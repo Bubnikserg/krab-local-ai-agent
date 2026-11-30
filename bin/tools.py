@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """
 tools.py — расширенный набор офисных и системных инструментов автономного агента
 для работы через Selectel ИИ-роутер.
@@ -1168,6 +1168,294 @@ def fetch_url(url, max_chars=15000):
                "truncated": len(text) > max_chars, "content": text[:max_chars]})
 
 
+# ---------------------------------------------------------------------------
+# GIT: совместная разработка. git.exe выполняется НА СТОРОНЕ СЕРВЕРА — в песочнице
+# run_python_snippet сеть и subprocess запрещены, поэтому инструменты отдельные.
+# Репозиторий — подпапка рабочей папки проекта с .git (или сама рабочая папка).
+# Адрес репозитория — свойство ПРОЕКТА (project.json -> git_repo, задаётся в
+# интерфейсе: шестерёнка проекта -> «Репозиторий»); глобальные настройки в bin\.env:
+#   GIT_CMD          — путь к git.exe (пусто — "git" из PATH)
+#   GIT_USER         — логин (Gitea/GitHub)
+#   GIT_PASS         — пароль или токен доступа (можно dpapi:<base64> — зашифрован DPAPI)
+#   GIT_AUTHOR_EMAIL — email автора коммитов (необязательно; иначе логин@git.local)
+# Чтение (git_status/git_diff/git_log) доступно всегда; изменение репозитория
+# (clone, ветки, commit, pull, push, merge) — только в режиме «Полная автономность».
+# Учётные данные подставляются в заголовок команды и в .git/config НЕ записываются.
+# ---------------------------------------------------------------------------
+_GIT_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,200}$")
+
+
+def _project_git_repo(p=None):
+    """Адрес git-репозитория проекта (project.json -> git_repo). Пусто — проект без репозитория."""
+    if not p:
+        return ""
+    try:
+        with open(os.path.join(_workspace(p), "project.json"), encoding="utf-8") as f:
+            return str(json.load(f).get("git_repo") or "").strip()
+    except Exception:
+        return ""
+
+
+def _dpapi_decrypt_t(b64text):
+    """Расшифровка значений вида dpapi:<base64> из .env (тот же механизм DPAPI, что в app.py)."""
+    import base64 as _b64
+    import ctypes
+    class _BLOB(ctypes.Structure):
+        _fields_ = [("cbData", ctypes.c_ulong), ("pbData", ctypes.c_void_p)]
+    bin_data = _b64.b64decode(b64text)
+    buf = ctypes.create_string_buffer(bin_data, len(bin_data))
+    blob_in = _BLOB(len(bin_data), ctypes.cast(buf, ctypes.c_void_p))
+    blob_out = _BLOB()
+    if not ctypes.windll.crypt32.CryptUnprotectData(
+            ctypes.byref(blob_in), None, None, None, None, 0, ctypes.byref(blob_out)):
+        raise ToolError("Не удалось расшифровать значение .env (оно создано другим пользователем Windows или на другой машине?)")
+    try:
+        return ctypes.string_at(blob_out.pbData, blob_out.cbData).decode("utf-8")
+    finally:
+        ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(blob_out.pbData))
+
+
+def _git_secret(name):
+    """Значение из .env с поддержкой dpapi:<base64>."""
+    v = (os.environ.get(name) or "").strip()
+    if v.startswith("dpapi:"):
+        try:
+            return _dpapi_decrypt_t(v[6:])
+        except ToolError:
+            raise
+        except Exception as e:
+            raise ToolError("Не удалось расшифровать %s: %s" % (name, e))
+    return v
+
+
+def _git_exe():
+    return (os.environ.get("GIT_CMD") or "").strip() or "git"
+
+
+def _git_auth_args():
+    """Аргументы для сетевых команд git: авторизация заголовком, без записи в .git/config."""
+    user, pwd = _git_secret("GIT_USER"), _git_secret("GIT_PASS")
+    if user and pwd:
+        import base64 as _b64
+        tok = _b64.b64encode(("%s:%s" % (user, pwd)).encode("utf-8")).decode("ascii")
+        return ["-c", "http.extraHeader=Authorization: Basic " + tok]
+    return []
+
+
+def _git_run(args, cwd, timeout=25):
+    """git.exe: возвращает (код, stdout+stderr). Код не проверяется — решает вызывающий
+    (у merge/pull конфликт — это отчёт, а не ошибка)."""
+    env = dict(os.environ)
+    env.update({"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "echo", "GIT_EDITOR": "echo",
+                "SSH_ASKPASS": "echo", "GCM_INTERACTIVE": "never"})
+    try:
+        proc = subprocess.run([_git_exe()] + args, cwd=cwd, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=timeout, env=env)
+    except FileNotFoundError:
+        raise ToolError("git.exe не найден: установите Git for Windows и укажите путь в GIT_CMD (bin\\.env).")
+    except subprocess.TimeoutExpired:
+        raise ToolError("git не ответил за %d сек — операция прервана." % timeout)
+    return proc.returncode, ((proc.stdout or "") + (proc.stderr or "")).strip()
+
+
+def _default_folder(url):
+    name = re.sub(r"[\\/]+", "/", (url or "").rstrip("/"))
+    name = name.rsplit("/", 1)[-1]
+    if name.endswith(".git"):
+        name = name[:-4]
+    return re.sub(r"[^A-Za-z0-9._\-]", "_", name) or "repo"
+
+
+def _find_repo(p=None):
+    """Папка репозитория проекта: сама рабочая папка или одна подпапка с .git."""
+    ws = _workspace(p)
+    if os.path.isdir(os.path.join(ws, ".git")):
+        return ws
+    found = [os.path.join(ws, n) for n in sorted(os.listdir(ws))
+             if os.path.isdir(os.path.join(ws, n)) and os.path.isdir(os.path.join(ws, n, ".git"))]
+    if not found:
+        raise ToolError("В рабочей папке проекта нет git-репозитория — сначала выполните git_clone.")
+    if len(found) > 1:
+        raise ToolError("Найдено несколько репозиториев (%s) — оставьте один или перенесите лишние."
+                        % ", ".join(_display(f, p) for f in found[:3]))
+    return found[0]
+
+
+def _conflict_report(repo):
+    """Список конфликтных файлов с фрагментами маркеров — или None, если конфликтов нет."""
+    code, out = _git_run(["diff", "--name-only", "--diff-filter=U"], repo)
+    files = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    if not files:
+        return None
+    parts = ["Конфликты слияния в %d файл(ах): %s" % (len(files), ", ".join(files[:20])),
+             "Конфликтные места помечены <<<<<<< HEAD ... ======= ... >>>>>>>. "
+             "Разрешите их (запишите исправленные файлы), затем выполните git_commit."]
+    for f in files[:5]:
+        try:
+            with open(os.path.join(repo, f), encoding="utf-8", errors="replace") as fh:
+                lines = fh.read().splitlines()
+        except Exception:
+            continue
+        idx = [i for i, ln in enumerate(lines) if ln.startswith("<<<<<<<")]
+        if idx:
+            excerpts = ["\n".join(lines[max(0, i - 2):i + 12]) for i in idx[:3]]
+            parts.append("Файл %s (начало конфликтов):\n%s" % (f, _clip("\n...\n".join(excerpts), 4000)))
+    return "\n\n".join(parts)
+
+
+def _git_identity(repo):
+    """Гарантирует автора коммитов в локальной конфигурации репозитория."""
+    code, cur = _git_run(["config", "user.name"], repo)
+    if (cur or "").strip():
+        return
+    user = _git_secret("GIT_USER") or "krab"
+    email = _git_secret("GIT_AUTHOR_EMAIL") or ("krab@git.local")
+    _git_run(["config", "user.name", user], repo)
+    _git_run(["config", "user.email", email], repo)
+
+
+def git_clone(folder="", url="", _project=None):
+    """Клонирует репозиторий проекта (адрес из настроек проекта или параметр url)
+    в подпапку рабочей папки."""
+    ws = _workspace(_project)
+    repo_url = (url or _project_git_repo(_project) or "").strip()
+    if not repo_url:
+        raise ToolError("У проекта нет адреса репозитория: задайте его в шестерёнке проекта → «Репозиторий» (или передайте url).")
+    if not re.match(r"^https?://", repo_url, re.I):
+        raise ToolError("Адрес репозитория должен начинаться с http:// или https://")
+    target = (folder or "").strip() or _default_folder(repo_url)
+    if not _GIT_BRANCH_RE.match(target):
+        raise ToolError("Недопустимое имя папки: %s" % target)
+    dst = os.path.join(ws, target)
+    if os.path.exists(dst) and os.listdir(dst):
+        raise ToolError("Папка %s уже существует и не пуста." % target)
+    code, out = _git_run(_git_auth_args() + ["clone", repo_url, dst], ws, timeout=300)
+    if code != 0:
+        raise ToolError("git clone: %s" % (out[:800] or "код %d" % code))
+    _git_identity(dst)
+    return _j({"ok": True, "repo": target, "url": repo_url})
+
+
+def git_status(_project=None):
+    """Ветка и состояние рабочей копии: изменённые/новые файлы, конфликты, отставание от сервера."""
+    repo = _find_repo(_project)
+    code, out = _git_run(["status", "-b", "-s"], repo)
+    lines = out.splitlines()
+    branch = lines[0][3:].strip() if lines and lines[0].startswith("## ") else ""
+    conflicts = [ln[3:].strip() for ln in lines if ln.startswith("UU") or ln.startswith("AA")]
+    return _j({"branch": branch, "repo": _display(repo, _project),
+               "conflicts": conflicts,
+               "status": "\n".join(lines[1:])[:3000] or "(рабочая копия чистая)"})
+
+
+def git_diff(target="", staged=False, _project=None):
+    """Различия: рабочая копия или staged против HEAD, либо против коммита/ветки/файла (target)."""
+    repo = _find_repo(_project)
+    tgt = (target or "").strip()
+    if tgt.startswith("-"):
+        raise ToolError("target не может начинаться с дефиса.")
+    base = ["diff", "--staged"] if staged else ["diff"]
+    code, stat = _git_run(base + ["--stat"] + ([tgt] if tgt else []), repo)
+    code2, full = _git_run(base + ([tgt] if tgt else []), repo)
+    return _j({"target": tgt or ("staged" if staged else "рабочая копия"),
+               "stat": stat[:2000] or "(различий нет)", "diff": _clip(full) if full else "(различий нет)"})
+
+
+def git_log(count=10, _project=None):
+    """Последние коммиты: хеш, автор, дата, сообщение."""
+    repo = _find_repo(_project)
+    n = max(1, min(50, int(count or 10)))
+    code, out = _git_run(["log", "--pretty=format:%h | %an | %ad | %s", "--date=short",
+                          "-n", str(n)], repo)
+    return _j({"commits": out if out else "(коммитов нет — репозиторий пуст)"})
+
+
+def git_branch(action="list", name="", _project=None):
+    """Ветки: action = list | create | switch. create/switch меняют рабочую копию."""
+    repo = _find_repo(_project)
+    act = (action or "list").strip().lower()
+    nm = (name or "").strip()
+    if act == "list":
+        code, out = _git_run(["branch", "-a", "-v"], repo)
+        return _j({"branches": out or "(веток нет)"})
+    if not _GIT_BRANCH_RE.match(nm):
+        raise ToolError("Недопустимое имя ветки: %r (буквы, цифры, . _ / -)" % nm)
+    if act == "create":
+        code, out = _git_run(["branch", nm], repo)
+        if code != 0:
+            raise ToolError("git branch: %s" % out[:500])
+        return _j({"ok": True, "created": nm, "note": "переключитесь: git_branch action=switch"})
+    if act == "switch":
+        code, out = _git_run(["checkout", nm], repo)
+        if code != 0:
+            raise ToolError("git checkout: %s" % out[:500])
+        return _j({"ok": True, "switched_to": nm})
+    raise ToolError("Неизвестное действие: %s (list | create | switch)" % act)
+
+
+def git_commit(message, add_all=True, _project=None):
+    """Коммитит изменения: сначала add -A (если add_all), затем commit с сообщением."""
+    repo = _find_repo(_project)
+    msg = (message or "").strip()
+    if not msg:
+        raise ToolError("Нужно сообщение коммита (message).")
+    code, st = _git_run(["status", "--porcelain"], repo)
+    if add_all:
+        _git_run(["add", "-A"], repo)
+    elif not st.strip():
+        return _j({"ok": True, "committed": False, "note": "нечего коммитить — рабочая копия чистая"})
+    _git_identity(repo)
+    code, out = _git_run(["commit", "-m", msg], repo)
+    if code != 0:
+        if "nothing to commit" in out:
+            return _j({"ok": True, "committed": False, "note": "нечего коммитить — изменений нет"})
+        raise ToolError("git commit: %s" % out[:800])
+    code, head = _git_run(["log", "-1", "--pretty=format:%h %s"], repo)
+    return _j({"ok": True, "committed": True, "commit": head})
+
+
+def git_pull(_project=None):
+    """Подтягивает изменения с сервера (fetch + merge) в текущую ветку."""
+    repo = _find_repo(_project)
+    code, out = _git_run(_git_auth_args() + ["pull", "--no-rebase", "--no-edit"], repo, timeout=120)
+    if code != 0:
+        conf = _conflict_report(repo)
+        if conf:
+            return _j({"ok": False, "conflict": True, "report": _clip(conf)})
+        raise ToolError("git pull: %s" % out[:800])
+    return _j({"ok": True, "output": out[:3000] or "(уже актуально)"})
+
+
+def git_push(branch="", _project=None):
+    """Отправляет текущую (или указанную) ветку на сервер (origin)."""
+    repo = _find_repo(_project)
+    code, cur = _git_run(["rev-parse", "--abbrev-ref", "HEAD"], repo)
+    branch = (branch or "").strip() or (cur or "").strip()
+    if not branch or branch == "HEAD":
+        raise ToolError("Не определена текущая ветка — укажите branch.")
+    if not _GIT_BRANCH_RE.match(branch):
+        raise ToolError("Недопустимое имя ветки: %r" % branch)
+    code, out = _git_run(_git_auth_args() + ["push", "-u", "origin", branch], repo, timeout=120)
+    if code != 0:
+        raise ToolError("git push: %s" % out[:800])
+    return _j({"ok": True, "branch": branch, "output": out[-2000:]})
+
+
+def git_merge(branch, _project=None):
+    """Вливает ветку branch в текущую. При конфликтах — отчёт с файлами и фрагментами."""
+    repo = _find_repo(_project)
+    nm = (branch or "").strip()
+    if not _GIT_BRANCH_RE.match(nm):
+        raise ToolError("Недопустимое имя ветки: %r" % nm)
+    code, out = _git_run(["merge", nm], repo)
+    if code != 0:
+        conf = _conflict_report(repo)
+        if conf:
+            return _j({"ok": False, "conflict": True, "report": _clip(conf)})
+        raise ToolError("git merge: %s" % out[:800])
+    return _j({"ok": True, "merged": nm, "output": out[:2000]})
+
+
 def create_pptx(filepath, title="", slides_json=None, _project=None):
     """Создаёт презентацию PowerPoint: slides_json — список слайдов
     {"title": "...", "bullets": ["...", "..."], "notes": "..."}."""
@@ -1490,6 +1778,122 @@ S_CREATE_PPTX = {
     },
 }
 
+S_GIT_CLONE = {
+    "type": "function",
+    "function": {
+        "name": "git_clone",
+        "description": "Клонирует git-репозиторий проекта (адрес задан в шестерёнке проекта → «Репозиторий», или передайте url) в подпапку рабочей папки. Логин/токен берутся из настроек (.env: GIT_USER/GIT_PASS).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "folder": {"type": "string", "description": "Имя подпапки для клона (по умолчанию — из адреса репозитория)"},
+                "url": {"type": "string", "description": "Адрес репозитория (по умолчанию — адрес из настроек проекта)"},
+            },
+        },
+    },
+}
+
+S_GIT_STATUS = {
+    "type": "function",
+    "function": {
+        "name": "git_status",
+        "description": "Состояние git-репозитория проекта: текущая ветка, изменённые/новые файлы, конфликты слияния, отставание от сервера.",
+        "parameters": {"type": "object", "properties": {}},
+    },
+}
+
+S_GIT_DIFF = {
+    "type": "function",
+    "function": {
+        "name": "git_diff",
+        "description": "Различия (diff): рабочей копии или staged против HEAD, либо против коммита/ветки/файла.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Коммит, ветка или путь файла (необязательно)"},
+                "staged": {"type": "boolean", "description": "true — сравнивать проиндексированное (после git add)"},
+            },
+        },
+    },
+}
+
+S_GIT_LOG = {
+    "type": "function",
+    "function": {
+        "name": "git_log",
+        "description": "Последние коммиты репозитория: хеш, автор, дата, сообщение.",
+        "parameters": {
+            "type": "object",
+            "properties": {"count": {"type": "integer", "description": "Сколько коммитов (по умолчанию 10, максимум 50)"}},
+        },
+    },
+}
+
+S_GIT_BRANCH = {
+    "type": "function",
+    "function": {
+        "name": "git_branch",
+        "description": "Ветки репозитория: action=list — показать все; create — создать ветку; switch — переключиться на ветку.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "description": "list | create | switch"},
+                "name": {"type": "string", "description": "Имя ветки (для create/switch)"},
+            },
+        },
+    },
+}
+
+S_GIT_COMMIT = {
+    "type": "function",
+    "function": {
+        "name": "git_commit",
+        "description": "Коммитит изменения в репозиторий: add -A (если add_all) + commit с сообщением. Не отправляет на сервер — для этого git_push.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "message": {"type": "string", "description": "Сообщение коммита (кратко и по существу)"},
+                "add_all": {"type": "boolean", "description": "Добавить все изменения (по умолчанию true)"},
+            },
+            "required": ["message"],
+        },
+    },
+}
+
+S_GIT_PULL = {
+    "type": "function",
+    "function": {
+        "name": "git_pull",
+        "description": "Подтягивает изменения с сервера в текущую ветку (fetch + merge). При конфликтах возвращает их список и фрагменты.",
+        "parameters": {"type": "object", "properties": {}},
+    },
+}
+
+S_GIT_PUSH = {
+    "type": "function",
+    "function": {
+        "name": "git_push",
+        "description": "Отправляет текущую (или указанную) ветку на сервер (origin). Используется после git_commit, когда работой нужно поделиться с коллегами.",
+        "parameters": {
+            "type": "object",
+            "properties": {"branch": {"type": "string", "description": "Ветка (по умолчанию текущая)"}},
+        },
+    },
+}
+
+S_GIT_MERGE = {
+    "type": "function",
+    "function": {
+        "name": "git_merge",
+        "description": "Вливает ветку branch в текущую. При конфликтах возвращает их список и фрагменты — разрешите их (write_text_file) и закоммитьте (git_commit).",
+        "parameters": {
+            "type": "object",
+            "properties": {"branch": {"type": "string", "description": "Ветка, которую вливаем"}},
+            "required": ["branch"],
+        },
+    },
+}
+
 # Реестр: имя → функция
 TOOL_REGISTRY = {
     "list_workspace_files": list_workspace_files,
@@ -1510,15 +1914,26 @@ TOOL_REGISTRY = {
     "read_email": read_email,
     "create_pptx": create_pptx,
     "fetch_url": fetch_url,
+    "git_clone": git_clone,
+    "git_status": git_status,
+    "git_diff": git_diff,
+    "git_log": git_log,
+    "git_branch": git_branch,
+    "git_commit": git_commit,
+    "git_pull": git_pull,
+    "git_push": git_push,
+    "git_merge": git_merge,
 }
 
 READONLY_TOOL_SCHEMAS = [
     S_LIST_FILES, S_SEARCH, S_READ_TEXT, S_READ_DOCX,
     S_READ_XLSX, S_READ_PDF, S_TIME, S_CALC,
     S_OCR, S_READ_PPTX, S_READ_EMAIL,
+    S_GIT_STATUS, S_GIT_DIFF, S_GIT_LOG,
 ]
 AUTONOMY_TOOL_SCHEMAS = [
     S_WRITE_TEXT, S_CREATE_DOCX, S_CREATE_XLSX, S_MANAGE, S_PY, S_CREATE_PPTX,
+    S_GIT_CLONE, S_GIT_BRANCH, S_GIT_COMMIT, S_GIT_PULL, S_GIT_PUSH, S_GIT_MERGE,
 ]
 # Инструменты, которым нужен интернет: включаются отдельной галочкой «Доступ в интернет»
 WEB_TOOL_SCHEMAS = [S_FETCH]

@@ -225,6 +225,9 @@ class SettingsSaveRequest(BaseModel):
     api_key: str = ""
     daily_limit: float | None = None  # руб. в день; 0 — без лимита; None — не менять
     stream_stall_timeout: float | None = None  # сек тишины потока модели; None — не менять
+    git_cmd: str = ""    # путь к git.exe; пусто — не менять
+    git_user: str = ""   # логин Gitea/GitHub; пусто — не менять
+    git_pass: str = ""   # пароль/токен; пусто — не менять (сохраняется зашифрованным)
 
 
 def _update_env_file(updates):
@@ -260,6 +263,9 @@ def get_settings():
         "has_proxy_password": bool(_secrets["proxy_password"]),
         "daily_limit": _daily_limit(),
         "stream_stall_timeout": _stream_stall_timeout(),
+        "git_cmd": (os.getenv("GIT_CMD", "") or "").strip(),
+        "git_user": (os.getenv("GIT_USER", "") or "").strip(),
+        "has_git_pass": bool((os.getenv("GIT_PASS", "") or "").strip()),
         "lan_exposed": lan_exposed(),
         "bind_host": _bind_host(),
     }
@@ -313,6 +319,16 @@ def save_settings(req: SettingsSaveRequest):
             updates["SELECTEL_API_KEY"] = "dpapi:" + dpapi_encrypt(req.api_key.strip())
             apply_env["SELECTEL_API_KEY"] = updates["SELECTEL_API_KEY"]  # иначе перезапуск унаследует старый ключ
             _secrets["api_key"] = req.api_key.strip()
+        # git: путь/логин хранятся открыто, пароль/токен — зашифрованным (dpapi:...)
+        if req.git_cmd.strip():
+            updates["GIT_CMD"] = req.git_cmd.strip()
+            apply_env["GIT_CMD"] = req.git_cmd.strip()
+        if req.git_user.strip():
+            updates["GIT_USER"] = req.git_user.strip()
+            apply_env["GIT_USER"] = req.git_user.strip()
+        if req.git_pass.strip():
+            updates["GIT_PASS"] = "dpapi:" + dpapi_encrypt(req.git_pass.strip())
+            apply_env["GIT_PASS"] = updates["GIT_PASS"]  # иначе перезапуск унаследует старый пароль
         # порт при первом сохранении записывается в .env, чтобы его было видно и можно было поменять
         env_path = BASE_DIR / ".env"
         env_text = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
@@ -2578,11 +2594,13 @@ def _load_project_settings(name):
             # для старых файлов берём умолчания
             "web_access": bool(data.get("web_access", False)) if ver >= 2 else False,
             "auto_code": bool(data.get("auto_code", True)) if ver >= 2 else True,
+            # git-репозиторий проекта: адрес Gitea/GitHub; пусто — проект без репозитория
+            "git_repo": str(data.get("git_repo", "")),
             # параметр restrict_outside устарел и не используется: песочница включена всегда
         }
     except Exception:
         return {"model": "", "temperature": 0.4, "full_autonomy": False,
-                "web_access": False, "auto_code": True}
+                "web_access": False, "auto_code": True, "git_repo": ""}
 
 
 class SettingsRequest(BaseModel):
@@ -2592,6 +2610,7 @@ class SettingsRequest(BaseModel):
     full_autonomy: bool = False
     web_access: bool = False
     auto_code: bool = True
+    git_repo: str | None = None  # адрес git-репозитория; None — не менять
 
 
 @app.post("/api/projects/settings")
@@ -2600,6 +2619,10 @@ def save_project_settings(req: SettingsRequest):
     if not name or not os.path.isdir(project_dir(name)):
         return JSONResponse(status_code=404, content={"ok": False, "error": "Проект не найден"})
     try:
+        if req.git_repo is None:
+            git_repo = _load_project_settings(name).get("git_repo", "")
+        else:
+            git_repo = (req.git_repo or "").strip()
         settings = {
             "ver": 2,
             "model": (req.model or "").strip(),
@@ -2607,6 +2630,7 @@ def save_project_settings(req: SettingsRequest):
             "full_autonomy": bool(req.full_autonomy),
             "web_access": bool(req.web_access),
             "auto_code": bool(req.auto_code),
+            "git_repo": git_repo,
         }
         with open(_settings_file(name), "w", encoding="utf-8") as f:
             json.dump(settings, f, ensure_ascii=False, indent=2)
@@ -2614,6 +2638,42 @@ def save_project_settings(req: SettingsRequest):
         return {"ok": True}
     except Exception as e:
         log.exception("ошибка сохранения настроек проекта %r", name)
+        return JSONResponse(status_code=500, content={"ok": False, "error": str(e)[:300]})
+
+
+class GitRepoRequest(BaseModel):
+    name: str
+    git_repo: str = ""  # адрес репозитория; пустая строка — проект без репозитория
+
+
+@app.get("/api/projects/git")
+def get_project_git(name: str = ""):
+    """Адрес git-репозитория проекта (для диалога «Репозиторий»)."""
+    info, err = _get_project_or_error(name)
+    if err:
+        return err
+    return {"ok": True, "name": info[0], "git_repo": _load_project_settings(info[0]).get("git_repo", "")}
+
+
+@app.post("/api/projects/git")
+def save_project_git(req: GitRepoRequest):
+    """Сохраняет/очищает адрес git-репозитория проекта (остальные настройки не трогает)."""
+    info, err = _get_project_or_error(req.name)
+    if err:
+        return err
+    checked = info[0]
+    url = (req.git_repo or "").strip()
+    if url and not re.match(r"^https?://", url, re.I):
+        return JSONResponse(status_code=400, content={"ok": False, "error": "Адрес должен начинаться с http:// или https://"})
+    try:
+        st = _load_project_settings(checked)
+        st["git_repo"] = url
+        with open(_settings_file(checked), "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False, indent=2)
+        log.info("git-репозиторий проекта %s: %s", checked, url or "(очищен)")
+        return {"ok": True, "git_repo": url}
+    except Exception as e:
+        log.exception("ошибка сохранения git-репозитория проекта %r", checked)
         return JSONResponse(status_code=500, content={"ok": False, "error": str(e)[:300]})
 
 
@@ -2646,11 +2706,56 @@ def open_project(req: ProjectRequest):
             os.startfile(pdir)  # Windows: проводник
         else:
             subprocess.Popen(["xdg-open", pdir])
+        # проводник открывается фоновым окном — поднимаем его наверх (в фокус)
+        _focus_explorer_window(checked)
         log.info("открыта папка проекта: %s", pdir)
         return {"ok": True}
     except Exception as e:
         log.error("не удалось открыть папку проекта %r: %s", pdir, e)
         return JSONResponse(status_code=500, content={"ok": False, "error": str(e)[:300]})
+
+
+def _focus_explorer_window(folder_name, wait_seconds=3.0):
+    """Ждёт окно проводника с папкой folder_name и выводит его на передний план."""
+    import ctypes
+    import time as _time
+
+    _EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+    user32 = ctypes.windll.user32
+    EnumWindows = user32.EnumWindows
+    IsWindowVisible = user32.IsWindowVisible
+    GetClassNameW = user32.GetClassNameW
+    GetWindowTextW = user32.GetWindowTextW
+    SetForegroundWindow = user32.SetForegroundWindow
+    ShowWindow = user32.ShowWindow
+    keybd_event = user32.keybd_event
+
+    buf_class, buf_title = ctypes.create_unicode_buffer(256), ctypes.create_unicode_buffer(512)
+    found = []
+
+    def _enum(hwnd, _):
+        if IsWindowVisible(hwnd):
+            GetClassNameW(hwnd, buf_class, 256)
+            if buf_class.value in ("CabinetWClass", "ExploreWClass"):
+                GetWindowTextW(hwnd, buf_title, 512)
+                if folder_name.lower() in buf_title.value.lower():
+                    found.append(hwnd)
+        return True
+
+    deadline = _time.monotonic() + wait_seconds
+    while _time.monotonic() < deadline and not found:
+        _time.sleep(0.15)
+        found.clear()
+        EnumWindows(_EnumWindowsProc(_enum), None)
+
+    if found:
+        hwnd = found[-1]  # самое свежее окно с таким заголовком
+        ShowWindow(hwnd, 9)  # SW_RESTORE
+        # Windows не разрешает чужому процессу забрать фокус просто так —
+        # трюк с нажатием ALT снимает это ограничение
+        keybd_event(0x12, 0, 0, 0)   # ALT down
+        SetForegroundWindow(hwnd)
+        keybd_event(0x12, 0, 2, 0)   # ALT up
 
 
 @app.post("/api/projects/delete")

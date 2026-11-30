@@ -357,6 +357,19 @@ details.reason .reason-body {
 }
 #input:focus { border-color: var(--accent); }
 #btn-send { width: auto; padding: 11px 20px; height: 46px; }
+/* --- контекстное меню проекта (шестерёнка) --- */
+.proj-menu {
+  position: fixed; z-index: 95; min-width: 210px; display: none;
+  background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+  box-shadow: 0 10px 30px rgba(0,0,0,.25); padding: 6px;
+}
+.proj-menu button {
+  display: block; width: 100%; text-align: left; border: 0; background: none;
+  color: var(--text); font-size: 13.5px; padding: 9px 12px; border-radius: 7px; cursor: pointer;
+}
+.proj-menu button:hover { background: var(--hover, rgba(128,128,128,.12)); }
+.proj-menu button.danger { color: var(--danger); }
+.proj-menu .menu-note { font-size: 11px; color: var(--muted); padding: 4px 12px 6px; border-top: 1px solid var(--border); margin-top: 4px; }
 #model-price-box {
   font-size: 11px; line-height: 1.45; color: var(--muted); text-align: right;
   padding: 2px 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -586,6 +599,35 @@ details.reason .reason-body {
   </div>
 </div>
 
+<!-- контекстное меню проекта (шестерёнка) -->
+<div id="proj-menu" class="proj-menu">
+  <button data-act="open">&#128193; Открыть папку</button>
+  <button data-act="repo">&#127942; Репозиторий…</button>
+  <button data-act="compact">&#128230; Сжать</button>
+  <button data-act="delete" class="danger">&#128465; Удалить</button>
+  <div class="menu-note" id="proj-menu-repo"></div>
+</div>
+
+<!-- диалог «Репозиторий проекта» -->
+<div id="git-repo-overlay" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,.45); z-index:80; align-items:center; justify-content:center;">
+  <div style="background:var(--card); color:var(--text); border:1px solid var(--border); border-radius:14px; max-width:520px; width:92%; padding:20px 24px; font-size:14px; line-height:1.55;">
+    <div style="font-size:17px; font-weight:600; margin-bottom:4px;">Git-репозиторий проекта <span id="git-repo-project"></span></div>
+    <div style="font-size:12.5px; color:var(--muted); margin-bottom:10px;">
+      Адрес репозитория в Gitea/GitHub, например: <code>http://192.168.1.10:3000/myteam/mysystem.git</code>.
+      Логин и пароль/токен задаются один раз в настройках (шестерёнка) → раздел GIT.
+      Пустой адрес — проект без репозитория: агент не будет предлагать git-операции.
+    </div>
+    <label class="fld">Адрес репозитория</label>
+    <input type="text" id="git-repo-input" placeholder="http://192.168.1.10:3000/myteam/mysystem.git" spellcheck="false" autocomplete="off">
+    <div id="git-repo-error" style="color:var(--danger); font-size:12px; min-height:16px; margin:6px 0;"></div>
+    <div style="display:flex; gap:10px; margin-top:8px; flex-wrap:wrap;">
+      <button class="btn primary" id="git-repo-save" style="width:auto; padding:9px 16px;">Сохранить</button>
+      <button class="btn" id="git-repo-clear" style="width:auto; padding:9px 16px;">Убрать репозиторий</button>
+      <button class="btn" id="git-repo-cancel" style="width:auto; padding:9px 16px;">Отмена</button>
+    </div>
+  </div>
+</div>
+
 <div id="settings-overlay" style="display:none">
   <div id="settings-modal">
     <div id="settings-head"><span>Настройки подключения</span><button id="settings-close" title="Закрыть">&times;</button></div>
@@ -620,6 +662,17 @@ details.reason .reason-body {
       <input type="text" id="set-daily-limit" inputmode="decimal" placeholder="0" autocomplete="off">
       <label class="fld">Таймаут тишины модели, сек (если ответ «завис» — уменьшите)</label>
       <input type="text" id="set-stall-timeout" inputmode="numeric" placeholder="180" autocomplete="off">
+      <label class="fld" style="margin-top:12px; font-weight:600;">Git для совместной разработки</label>
+      <label class="fld">Путь к git.exe (пусто — искать в PATH)</label>
+      <input type="text" id="set-git-cmd" placeholder='например: C:\Program Files\Git\bin\git.exe' spellcheck="false" autocomplete="off">
+      <label class="fld">Логин (Gitea/GitHub) <span class="ok-badge" id="badge-git" style="display:none">&#10004; Пароль/токен сохранён</span></label>
+      <input type="text" id="set-git-user" placeholder="логин; пусто — не менять" spellcheck="false" autocomplete="off">
+      <label class="fld">Пароль ИЛИ токен доступа (сохраняется зашифрованным)</label>
+      <input type="password" id="set-git-pass" placeholder="пароль или токен; пусто — не менять" autocomplete="new-password">
+      <div style="font-size:11.5px; color:var(--muted); margin-top:2px;">
+        Подходит либо пароль от Gitea/GitHub, либо токен доступа (для Gitea: профиль → Настройки → Токены).
+        Адрес репозитория задаётся у каждого проекта: шестерёнка проекта → «Репозиторий».
+      </div>
       <div id="settings-error" style="color:var(--danger); font-size:12px; min-height:16px; margin:6px 0;"></div>
       <button class="btn primary" id="settings-save">Сохранить и перезапустить</button>
       <button class="btn" id="net-check" style="width:auto; padding:8px 14px; margin-top:6px;">Проверить связь с Selectel</button>
@@ -644,7 +697,10 @@ const GROUP_A = [
   {name: "calculate", desc: "калькулятор"},
   {name: "ocr_file", desc: "распознавание текста с картинок и сканов PDF"},
   {name: "read_pptx", desc: "чтение презентаций PowerPoint"},
-  {name: "read_email", desc: "чтение писем .eml и .msg"}
+  {name: "read_email", desc: "чтение писем .eml и .msg"},
+  {name: "git_status", desc: "состояние git-репозитория"},
+  {name: "git_diff", desc: "различия между версиями файлов"},
+  {name: "git_log", desc: "история коммитов"}
 ];
 const GROUP_B = [
   {name: "write_text_file", desc: "создание текстовых файлов"},
@@ -652,7 +708,13 @@ const GROUP_B = [
   {name: "create_or_update_xlsx", desc: "создание Excel-таблиц"},
   {name: "manage_files", desc: "копирование/перемещение файлов"},
   {name: "run_python_snippet", desc: "выполнение Python-кода"},
-  {name: "create_pptx", desc: "создание презентаций PowerPoint"}
+  {name: "create_pptx", desc: "создание презентаций PowerPoint"},
+  {name: "git_clone", desc: "клонирование репозитория"},
+  {name: "git_branch", desc: "ветки: список/создать/переключить"},
+  {name: "git_commit", desc: "коммит изменений"},
+  {name: "git_pull", desc: "подтянуть изменения с сервера"},
+  {name: "git_push", desc: "отправить ветку на сервер"},
+  {name: "git_merge", desc: "слить ветку в текущую"}
 ];
 const GROUP_W = [
   {name: "fetch_url", desc: "открыть веб-страницу по адресу"}
@@ -1846,24 +1908,12 @@ function projRow(key, label, isScratch) {
     save.onclick = (e) => { e.stopPropagation(); openProjModal(); };
     d.appendChild(save);
   } else {
-    const open = document.createElement("button");
-    open.className = "proj-ico";
-    open.textContent = "\u{1F4C2}";
-    open.title = "Открыть папку проекта в проводнике";
-    open.onclick = (e) => { e.stopPropagation(); openProjectFolder(key); };
-    d.appendChild(open);
-    const cmp = document.createElement("button");
-    cmp.className = "save-txt";
-    cmp.textContent = "Сжать";
-    cmp.title = "Сжать проект: очистить скриншоты и старые версии файлов, сжать историю в сводку";
-    cmp.onclick = (e) => { e.stopPropagation(); compactProject(key); };
-    d.appendChild(cmp);
-    const del = document.createElement("button");
-    del.className = "proj-ico";
-    del.textContent = "\u{1F5D1}";
-    del.title = "Удалить проект";
-    del.onclick = (e) => { e.stopPropagation(); deleteProject(key); };
-    d.appendChild(del);
+    const gear = document.createElement("button");
+    gear.className = "proj-ico";
+    gear.textContent = "\u2699";
+    gear.title = "Действия с проектом: папка, репозиторий, сжать, удалить";
+    gear.onclick = (e) => { e.stopPropagation(); openProjMenu(key, gear); };
+    d.appendChild(gear);
   }
   return d;
 }
@@ -1935,6 +1985,73 @@ async function deleteProject(name) {
     $("status").textContent = "Ошибка: " + e;
   }
 }
+
+/* ======================= КРАБ: меню проекта и репозиторий ======================= */
+(function () {
+  const menu = $("proj-menu");
+  let current = null;   // проект, для которого открыто меню
+  function closeMenu() { menu.style.display = "none"; current = null; }
+  document.addEventListener("click", (e) => { if (!menu.contains(e.target)) closeMenu(); });
+
+  window.openProjMenu = function (name, anchor) {
+    current = name;
+    menu.style.display = "block";
+    const note = $("proj-menu-repo");
+    note.textContent = "Репозиторий: …";
+    fetch("/api/projects/git?name=" + encodeURIComponent(name)).then(r => r.json()).then(d => {
+      if (current !== name) return;
+      note.textContent = d.git_repo ? "Репозиторий: " + d.git_repo : "Проект без репозитория";
+    }).catch(() => { note.textContent = ""; });
+    // позиционируем у шестерёнки, не вылезая за экран
+    const r = anchor.getBoundingClientRect(), mw = 230;
+    menu.style.left = Math.max(8, Math.min(window.innerWidth - mw - 8, r.right - mw)) + "px";
+    menu.style.top = Math.min(window.innerHeight - (menu.offsetHeight || 170) - 8, r.bottom + 6) + "px";
+  };
+
+  let repoTarget = null;
+  window.openGitRepoDialog = function (name) {
+    repoTarget = name;
+    $("git-repo-project").textContent = "«" + name + "»";
+    $("git-repo-error").textContent = "";
+    $("git-repo-input").value = "";
+    $("git-repo-overlay").style.display = "flex";
+    setTimeout(() => $("git-repo-input").focus(), 30);
+    fetch("/api/projects/git?name=" + encodeURIComponent(name)).then(r => r.json()).then(d => {
+      if (d.ok && repoTarget === name) $("git-repo-input").value = d.git_repo || "";
+    }).catch(() => {});
+  };
+  async function saveRepo(val) {
+    if (!repoTarget) return;
+    try {
+      const res = await fetch("/api/projects/git", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: repoTarget, git_repo: val })
+      });
+      const d = await res.json();
+      if (!d.ok) { $("git-repo-error").textContent = d.error || ("HTTP " + res.status); return; }
+      $("status").textContent = val ? "Репозиторий проекта «" + repoTarget + "» сохранён."
+                                    : "Проект «" + repoTarget + "» — без репозитория.";
+      $("git-repo-overlay").style.display = "none";
+    } catch (e) {
+      $("git-repo-error").textContent = "Ошибка: " + e;
+    }
+  }
+  $("git-repo-save").onclick = () => saveRepo($("git-repo-input").value.trim());
+  $("git-repo-clear").onclick = () => saveRepo("");
+  $("git-repo-cancel").onclick = () => { $("git-repo-overlay").style.display = "none"; };
+  overlayCloseGuard($("git-repo-overlay"), () => { $("git-repo-overlay").style.display = "none"; });
+
+  menu.addEventListener("click", (e) => {
+    const act = e.target.getAttribute && e.target.getAttribute("data-act");
+    if (!act || !current) return;
+    const name = current;
+    closeMenu();
+    if (act === "open") openProjectFolder(name);
+    else if (act === "repo") openGitRepoDialog(name);
+    else if (act === "compact") compactProject(name);
+    else if (act === "delete") deleteProject(name);
+  });
+})();
 async function switchTo(key) {
   const firstSwitch = currentKey !== key;
   const s = session(key);
@@ -2093,6 +2210,10 @@ function openSettingsModal() {
     $("badge-pass").style.display = d.has_proxy_password ? "" : "none";
     $("set-daily-limit").value = d.daily_limit ? String(d.daily_limit) : "";
     $("set-stall-timeout").value = d.stream_stall_timeout ? String(d.stream_stall_timeout) : "";
+    $("set-git-cmd").value = d.git_cmd || "";
+    $("set-git-user").value = d.git_user || "";
+    $("set-git-pass").value = "";   // пусто = не менять сохранённый пароль/токен
+    $("badge-git").style.display = d.has_git_pass ? "" : "none";
     syncProxyFields();
   }).catch(() => {});
   $("settings-overlay").style.display = "flex";
@@ -2129,7 +2250,10 @@ $("settings-save").onclick = async () => {
     ssl_verify: $("set-ssl-verify").checked,
     api_key: $("set-api-key").value.trim(),
     daily_limit: parseFloat(($("set-daily-limit").value || "0").replace(",", ".")) || 0,
-    stream_stall_timeout: parseFloat(($("set-stall-timeout").value || "").replace(",", ".")) || null
+    stream_stall_timeout: parseFloat(($("set-stall-timeout").value || "").replace(",", ".")) || null,
+    git_cmd: $("set-git-cmd").value.trim(),
+    git_user: $("set-git-user").value.trim(),
+    git_pass: $("set-git-pass").value
   };
   const btn = $("settings-save");
   btn.disabled = true;
