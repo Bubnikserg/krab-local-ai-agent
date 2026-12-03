@@ -23,6 +23,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import datetime
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))  # папка bin
@@ -1447,13 +1448,112 @@ def git_merge(branch, _project=None):
     nm = (branch or "").strip()
     if not _GIT_BRANCH_RE.match(nm):
         raise ToolError("Недопустимое имя ветки: %r" % nm)
-    code, out = _git_run(["merge", nm], repo)
+    code, out = _git_run(["merge", nm], repo, check=False)
     if code != 0:
         conf = _conflict_report(repo)
         if conf:
             return _j({"ok": False, "conflict": True, "report": _clip(conf)})
         raise ToolError("git merge: %s" % out[:800])
     return _j({"ok": True, "merged": nm, "output": out[:2000]})
+
+
+# ---------------------------------------------------------------------------
+# BSL Language Server: проверка синтаксиса и стандартов кода 1С. Подключается
+# галочкой «Проект 1С»; путь к exe — в настройках программы (.env BSL_LS_CMD).
+# Как git, выполняется на стороне сервера — песочница run_python_snippet не мешает.
+# ---------------------------------------------------------------------------
+_BSL_ISSUE_LIMIT = 300
+
+
+def _same_path(a, b):
+    """Сравнение путей без учёта регистра и направления слэшей."""
+    if not a:
+        return False
+    p = os.path.normcase(os.path.abspath(a.replace("/", os.sep)))
+    return p == os.path.normcase(os.path.abspath(b))
+
+
+def bsl_check(path="", _project=None):
+    """Проверяет .bsl-модули проекта BSL Language Server'ом (синтаксис + стандарты 1С)."""
+    exe = (os.environ.get("BSL_LS_CMD") or "").strip()
+    if not exe:
+        raise ToolError("BSL Language Server не подключён: скачайте bsl-language-server_win.zip с "
+                        "https://1c-syntax.github.io/bsl-language-server/, распакуйте и укажите путь "
+                        "к bsl-language-server.exe в настройках программы (шестерёнка).")
+    ws = _workspace(_project)
+    rel = (path or "").strip().replace("\\", "/").strip("/")
+    if rel:
+        target = os.path.realpath(os.path.join(ws, rel))
+        if not (target == ws or target.startswith(ws + os.sep)) or not os.path.exists(target):
+            raise ToolError("Путь вне рабочей папки или не существует: %s" % rel)
+    else:
+        target = ws
+    # если указан файл — анализируем его папку, из отчёта оставим только этот файл
+    only_file = target if os.path.isfile(target) else None
+    src_dir = os.path.dirname(target) if only_file else target
+
+    bsl_count = 0
+    for dp, dn, fn in os.walk(src_dir):
+        dn[:] = [d for d in dn if not d.startswith(".")]
+        bsl_count += sum(1 for f in fn if f.lower().endswith(".bsl"))
+    if not bsl_count:
+        return _j({"ok": True, "issues": [], "total": 0,
+                   "note": "В указанной папке нет .bsl-модулей — проверять нечего."})
+
+    out_dir = os.path.join(tempfile.gettempdir(), "krab_bsl_%d" % os.getpid())
+    shutil.rmtree(out_dir, ignore_errors=True)
+    try:
+        import subprocess as _sp
+        env = dict(os.environ)
+        try:
+            proc = _sp.run([exe, "--analyze", "--srcDir", src_dir, "--reporter", "json",
+                            "--outputDir", out_dir],
+                           cwd=ws, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=180, env=env)
+        except FileNotFoundError:
+            raise ToolError("BSL Language Server не найден по пути: %s — проверьте настройку BSL_LS_CMD." % exe)
+        except _sp.TimeoutExpired:
+            raise ToolError("Проверка заняла дольше 180 сек — прервано. Укажите более узкую папку/файл.")
+
+        report = None
+        try:
+            report = json.loads((proc.stdout or "").strip())
+        except (json.JSONDecodeError, TypeError):
+            pass
+        if not report and os.path.isdir(out_dir):
+            for fn in sorted(os.listdir(out_dir)):
+                if fn.lower().endswith((".json", ".log")):
+                    try:
+                        with open(os.path.join(out_dir, fn), encoding="utf-8-sig", errors="replace") as fh:
+                            report = json.loads(fh.read())
+                        break
+                    except Exception:
+                        continue
+
+        issues = []
+        entries = report.get("generalReport") if isinstance(report, dict) else report
+        if isinstance(entries, list):
+            for e in entries:
+                if not isinstance(e, dict):
+                    continue
+                fname = e.get("fileName") or e.get("file") or ""
+                rng = e.get("range") or {}
+                line = e.get("line") or (rng.get("start") or {}).get("line")
+                issues.append({
+                    "file": fname, "line": line,
+                    "severity": e.get("severity") or "",
+                    "rule": e.get("type") or e.get("checkId") or "",
+                    "message": (e.get("message") or e.get("description") or "")[:300],
+                })
+        issues = [i for i in issues if (not only_file or
+                  _same_path(i["file"], only_file) or _same_path(os.path.join(src_dir, i["file"]), only_file))]
+        issues.sort(key=lambda i: (i["severity"] != "error", i["severity"] != "warning", str(i["file"]), int(i["line"] or 0)))
+        return _j({"ok": True, "checked": _display(only_file or src_dir, _project),
+                   "bsl_files": bsl_count, "total": len(issues),
+                   "issues": issues[:_BSL_ISSUE_LIMIT],
+                   "note": "показаны первые %d из %d" % (_BSL_ISSUE_LIMIT, len(issues)) if len(issues) > _BSL_ISSUE_LIMIT else ""})
+    finally:
+        shutil.rmtree(out_dir, ignore_errors=True)
 
 
 def create_pptx(filepath, title="", slides_json=None, _project=None):
@@ -1894,6 +1994,18 @@ S_GIT_MERGE = {
     },
 }
 
+S_BSL_CHECK = {
+    "type": "function",
+    "function": {
+        "name": "bsl_check",
+        "description": "Проверяет модули 1С (файлы .bsl) BSL Language Server'ом: синтаксис и стандарты разработки 1С. Вызывайте после написания/изменения модуля — до выдачи кода пользователю. path — папка или файл .bsl относительно рабочей папки (пусто — весь проект).",
+        "parameters": {
+            "type": "object",
+            "properties": {"path": {"type": "string", "description": "Папка или .bsl-файл относительно рабочей папки (пусто — весь проект)"}},
+        },
+    },
+}
+
 # Реестр: имя → функция
 TOOL_REGISTRY = {
     "list_workspace_files": list_workspace_files,
@@ -1923,6 +2035,7 @@ TOOL_REGISTRY = {
     "git_pull": git_pull,
     "git_push": git_push,
     "git_merge": git_merge,
+    "bsl_check": bsl_check,
 }
 
 READONLY_TOOL_SCHEMAS = [
@@ -1938,15 +2051,19 @@ AUTONOMY_TOOL_SCHEMAS = [
 # Инструменты, которым нужен интернет: включаются отдельной галочкой «Доступ в интернет»
 WEB_TOOL_SCHEMAS = [S_FETCH]
 WEB_TOOL_NAMES = {s["function"]["name"] for s in WEB_TOOL_SCHEMAS}
+# Инструмент проверки кода 1С: включается галочкой «Проект 1С»
+BSL_TOOL_NAMES = {"bsl_check"}
 # Имена инструментов группы B: сервер отказывает в их вызове в режиме «Только чтение»
 AUTONOMY_TOOL_NAMES = {s["function"]["name"] for s in AUTONOMY_TOOL_SCHEMAS}
 
 
-def get_tools(full_autonomy=False, web_access=False):
+def get_tools(full_autonomy=False, web_access=False, onec=False):
     """Схемы инструментов для текущего режима доступа."""
     schemas = list(READONLY_TOOL_SCHEMAS)
     if full_autonomy:
         schemas += AUTONOMY_TOOL_SCHEMAS
     if web_access:
         schemas += WEB_TOOL_SCHEMAS
+    if onec:
+        schemas.append(S_BSL_CHECK)
     return schemas

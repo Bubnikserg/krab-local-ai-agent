@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>КРАБ</title>
-<link rel="icon" href="/favicon.ico">
+<link rel="icon" id="favicon" href="/favicon.ico">
 <style>
 :root {
   --bg: #faf9f5; --side: #f0eee6; --card: #ffffff; --bubble: #ece5d8;
@@ -369,6 +369,11 @@ details.reason .reason-body {
 }
 .proj-menu button:hover { background: var(--hover, rgba(128,128,128,.12)); }
 .proj-menu button.danger { color: var(--danger); }
+.proj-menu .menu-check {
+  display: flex; align-items: center; gap: 9px; width: 100%;
+  padding: 9px 12px; border-radius: 7px; cursor: pointer; font-size: 13.5px; color: var(--text);
+}
+.proj-menu .menu-check:hover { background: var(--hover, rgba(128,128,128,.12)); }
 .proj-menu .menu-note { font-size: 11px; color: var(--muted); padding: 4px 12px 6px; border-top: 1px solid var(--border); margin-top: 4px; }
 #model-price-box {
   font-size: 11px; line-height: 1.45; color: var(--muted); text-align: right;
@@ -456,7 +461,7 @@ details.reason .reason-body {
     <header id="topbar">
       <div id="current-model"><span id="proj-status"></span>Модель: <b id="model-name-label">—</b><span id="ctx-ind" style="margin-left:14px; font-size:12px; color:var(--muted);"></span></div>
       <div class="top-actions">
-        <button class="btn" id="btn-export" title="Сохранить текущий чат в файл Markdown">Экспорт чата</button>
+        <button class="btn" id="btn-compact" title="Сжать проект: очистить скриншоты и старые версии файлов, сжать историю в сводку">Сжать</button>
         <button class="btn" id="btn-spend">Расходы</button>
         <button class="btn" id="btn-refresh-models">Обновить модели</button>
         <button class="btn" id="btn-update-desc" title="Скачать свежие описания всех моделей из каталога Selectel (нужен токен из панели)">Обновить описания моделей</button>
@@ -601,10 +606,14 @@ details.reason .reason-body {
 
 <!-- контекстное меню проекта (шестерёнка) -->
 <div id="proj-menu" class="proj-menu">
-  <button data-act="open">&#128193; Открыть папку</button>
-  <button data-act="repo">&#127942; Репозиторий…</button>
-  <button data-act="compact">&#128230; Сжать</button>
-  <button data-act="delete" class="danger">&#128465; Удалить</button>
+  <button data-act="open" title="Открыть папку проекта в проводнике (окно выводится на передний план)">&#128193; Открыть папку</button>
+  <button data-act="repo" title="Адрес git-репозитория проекта (Gitea/GitHub). Пусто — проект без репозитория">&#127942; Репозиторий…</button>
+  <button data-act="rules" title="Правила.md — живой свод требований проекта: агент читает его перед каждой задачей и сам пополняет выявленными требованиями">&#128221; Правила проекта…</button>
+  <label class="menu-check" title="Агент соблюдает стандарты разработки 1С: стиль BSL, управляемые формы, БСП, аккуратные запросы; доступна проверка кода bsl_check, если подключён BSL Language Server (настройки)">
+    <input type="checkbox" id="proj-menu-onec"> Проект 1С
+  </label>
+  <button data-act="export" title="Сохранить переписку этого чата в файл Markdown (в папку «Загрузки»)">&#128209; Экспорт чата</button>
+  <button data-act="delete" class="danger" title="Удалить проект: файлы, историю и настройки — безвозвратно">&#128465; Удалить</button>
   <div class="menu-note" id="proj-menu-repo"></div>
 </div>
 
@@ -673,6 +682,12 @@ details.reason .reason-body {
         Подходит либо пароль от Gitea/GitHub, либо токен доступа (для Gitea: профиль → Настройки → Токены).
         Адрес репозитория задаётся у каждого проекта: шестерёнка проекта → «Репозиторий».
       </div>
+      <label class="fld">Путь к BSL Language Server (проверка кода 1С)</label>
+      <input type="text" id="set-bsl-cmd" placeholder='например: C:\Tools\bsl-language-server\bsl-language-server.exe' spellcheck="false" autocomplete="off">
+      <div style="font-size:11.5px; color:var(--muted); margin-top:2px;">
+        Скачайте <code>bsl-language-server_win.zip</code> с 1c-syntax.github.io/bsl-language-server, распакуйте
+        и укажите здесь путь к <code>bsl-language-server.exe</code>. Используется проектами с галочкой «Проект 1С».
+      </div>
       <div id="settings-error" style="color:var(--danger); font-size:12px; min-height:16px; margin:6px 0;"></div>
       <button class="btn primary" id="settings-save">Сохранить и перезапустить</button>
       <button class="btn" id="net-check" style="width:auto; padding:8px 14px; margin-top:6px;">Проверить связь с Selectel</button>
@@ -732,6 +747,7 @@ function mkSession(key) {
     model: "", temperature: 0.4, fullAutonomy: false,
     webAccess: false,             // «Доступ в интернет» — у проекта свой
     autoCode: true,               // «Выполнять код автоматически» — у проекта свой
+    onec: false,                  // «Проект 1С» — правила 1С и проверка BSL
     loaded: false,                // история/настройки загружены с диска
     rendered: false,              // DOM чата построен
     streaming: false, controller: null,
@@ -999,7 +1015,7 @@ function newTurn(s) {
   turn.appendChild(agent);
   v.appendChild(turn);
   if (currentKey === s.key) scrollDown();
-  const t = { s, turn, agent, textEl: null, textBuf: "", cost: 0, touched: false, capped: false,
+  const t = { s, turn, agent, textEl: null, textBuf: "", cost: 0, touched: false, capped: false, started: Date.now(),
               reasoningLen: 0, reasonBuf: "", reasonEl: null, reasonTimer: 0, thinkStart: 0, lastPing: 0,
               gotDone: false, terminated: false, stallWarned: false };
   return t;
@@ -1287,9 +1303,11 @@ function handleSse(t, ev, data) {
     hideThinking(t);
     t.s.messages.push(...(data.messages || []));
     const cost = (typeof data.cost_total === "number" && data.cost_total > 0) ? data.cost_total : t.cost;
+    const tm = (ms) => new Date(ms).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
     const foot = document.createElement("div");
     foot.className = "turn-footer";
     foot.innerHTML = (cost > 0 ? '<span class="cost-badge">Стоимость: ' + cost.toFixed(6) + " руб.</span>" : "") +
+      "<span>Время: " + tm(t.started) + "/" + tm(Date.now()) + "</span>" +
       "<span>Итераций агентского цикла: " + (t.iterCount || 0) + ".</span>";
     t.turn.appendChild(foot);
     if (currentKey !== t.s.key && t.touched) t.s.unread = true;
@@ -1310,7 +1328,7 @@ function persistSettings(s) {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name: s.project, model: s.model, temperature: s.temperature,
         full_autonomy: s.fullAutonomy, web_access: s.webAccess,
-        auto_code: s.autoCode })
+        auto_code: s.autoCode, onec: !!s.onec })
     }).catch(() => {});
   } else {
     localStorage.setItem("selagent-model", s.model);
@@ -1318,6 +1336,7 @@ function persistSettings(s) {
     localStorage.setItem("selagent-mode", s.fullAutonomy ? "full" : "readonly");
     localStorage.setItem("krab-web", s.webAccess ? "1" : "0");
     localStorage.setItem("krab-auto-code", s.autoCode ? "1" : "0");
+    localStorage.setItem("krab-onec", s.onec ? "1" : "0");
   }
 }
 
@@ -1335,6 +1354,7 @@ async function send() {
   s.streaming = true;
   s.rendered = true;
   $("btn-send").textContent = "Стоп";
+  if (window.krabTaskbar) window.krabTaskbar();   // значок в панели задач: «работает»
   const t = newTurn(s);
   showThinking(t);
   s.controller = new AbortController();
@@ -1373,6 +1393,7 @@ async function send() {
         full_autonomy: s.fullAutonomy,
         web_access: s.webAccess,
         auto_code: s.autoCode,
+        onec: !!s.onec,
         project: s.project
       }),
       signal: s.controller.signal
@@ -1434,6 +1455,7 @@ async function send() {
     s.streaming = false;
     s.controller = null;
     if (currentKey !== s.key && t.touched) s.unread = true;
+    if (window.krabTaskbar) window.krabTaskbar();   // значок: закончилось/есть результат
     $("btn-send").textContent = cur().streaming ? "Стоп" : "Отправить";
     renderProjects();
     updateTopbar();
@@ -1669,6 +1691,67 @@ function updateTopbar() {
   $("model-name-label").textContent = s.model || "—";
   if (window.krabModelPrice) window.krabModelPrice();   // подсказка с ценой модели
 }
+
+/* ======================= КРАБ: индикация в панели задач =======================
+   Окно программы открыто приложением без вкладок — значок на панели задач это иконка страницы.
+   Пока хоть в одном чате работает модель — иконка «крутится» (анимированный значок);
+   когда работа закончена, но результат не открыт — на иконке «восклицательный знак»
+   (иконка + заголовок + бейдж App Badging API, если браузер его поддерживает). */
+(function () {
+  const BASE_TITLE = document.title;
+  const link = $("favicon");
+  const baseIcon = link ? link.href : "";
+  const cnv = document.createElement("canvas");
+  cnv.width = cnv.height = 64;
+  const ctx = cnv.getContext("2d");
+  let spinTimer = 0, angle = 0;
+
+  function draw(angle, alert) {
+    ctx.clearRect(0, 0, 64, 64);
+    ctx.save();
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(4, 4, 56, 56, 14); else ctx.rect(4, 4, 56, 56);
+    ctx.fillStyle = "#1f2532"; ctx.fill();
+    ctx.font = "34px serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText("\u{1F980}", 32, 34);   // 🦀
+    if (angle != null) {   // крутящаяся дуга — «модель думает»
+      ctx.beginPath();
+      ctx.arc(50, 14, 8, angle, angle + Math.PI * 1.4);
+      ctx.strokeStyle = "#3f8cff"; ctx.lineWidth = 5; ctx.lineCap = "round"; ctx.stroke();
+    }
+    if (alert) {           // восклицательный знак — «есть результат»
+      ctx.beginPath(); ctx.arc(50, 14, 11, 0, Math.PI * 2);
+      ctx.fillStyle = "#e0483e"; ctx.fill();
+      ctx.fillStyle = "#fff"; ctx.font = "bold 17px sans-serif"; ctx.fillText("!", 50, 15);
+    }
+    ctx.restore();
+    link.href = cnv.toDataURL("image/png");
+  }
+
+  function anyStreaming() { for (const s of sessions.values()) if (s.streaming) return true; return false; }
+  function anyUnread() { for (const s of sessions.values()) if (s.unread) return true; return false; }
+
+  function refresh() {
+    const streaming = anyStreaming(), unread = anyUnread();
+    if (streaming) {
+      document.title = "\u23F3 КРАБ работает...";
+      if (navigator.setAppBadge) { try { navigator.setAppBadge(); } catch (e) {} }
+      if (!spinTimer) spinTimer = setInterval(() => { angle = (angle + 0.5) % (Math.PI * 2); draw(angle, false); }, 180);
+    } else if (unread) {
+      document.title = "\u2757 КРАБ — есть результат";
+      clearInterval(spinTimer); spinTimer = 0;
+      draw(null, true);
+      if (navigator.setAppBadge) { try { navigator.setAppBadge(); } catch (e) {} }
+    } else {
+      document.title = BASE_TITLE;
+      clearInterval(spinTimer); spinTimer = 0;
+      if (baseIcon) link.href = baseIcon; else draw(null, false);
+      if (navigator.clearAppBadge) { try { navigator.clearAppBadge(); } catch (e) {} }
+    }
+  }
+  window.krabTaskbar = refresh;
+  refresh();
+})();
 $("model-custom").oninput = () => {
   const s = cur();
   s.model = $("model-custom").value.trim();
@@ -1771,7 +1854,7 @@ function applyModeUI(s) {
   /* галочки «Режима прав» — у каждого чата свои */
   $("web-access").checked = !!s.webAccess;
   $("auto-code").checked = !!s.autoCode;
-  /* обе галочки про выполнение кода — только в «Полной автономности» */
+  /* галочка про выполнение кода — только в «Полной автономности» */
   $("auto-code").disabled = !s.fullAutonomy;
 }
 document.querySelectorAll("input[name=mode]").forEach(r => {
@@ -1795,6 +1878,8 @@ function renderTools() {
     undefined,
     t.name === "run_python_snippet" ? pythonRunHint() : undefined)));
   GROUP_W.forEach(t => ul.appendChild(toolLi(t, $("web-access").checked, "нужна галочка «Доступ в интернет»")));
+  ul.appendChild(toolLi({name: "bsl_check", desc: "проверка кода 1С BSL Language Server'ом"},
+    s.onec, "нужна галочка «Проект 1С» и подключённый BSL LS (настройки)"));
 }
 /* подсказка у run_python_snippet: как сейчас выполняется код */
 function pythonRunHint() {
@@ -1996,17 +2081,34 @@ async function deleteProject(name) {
   window.openProjMenu = function (name, anchor) {
     current = name;
     menu.style.display = "block";
-    const note = $("proj-menu-repo");
+    const note = $("proj-menu-repo"), chk = $("proj-menu-onec");
     note.textContent = "Репозиторий: …";
+    chk.checked = false;
     fetch("/api/projects/git?name=" + encodeURIComponent(name)).then(r => r.json()).then(d => {
       if (current !== name) return;
       note.textContent = d.git_repo ? "Репозиторий: " + d.git_repo : "Проект без репозитория";
+      chk.checked = !!d.onec;   // сохранённое состояние галочки проекта
     }).catch(() => { note.textContent = ""; });
     // позиционируем у шестерёнки, не вылезая за экран
     const r = anchor.getBoundingClientRect(), mw = 230;
     menu.style.left = Math.max(8, Math.min(window.innerWidth - mw - 8, r.right - mw)) + "px";
-    menu.style.top = Math.min(window.innerHeight - (menu.offsetHeight || 170) - 8, r.bottom + 6) + "px";
+    menu.style.top = Math.min(window.innerHeight - (menu.offsetHeight || 210) - 8, r.bottom + 6) + "px";
   };
+
+  /* галочка «Проект 1С»: сохраняем только этот флаг, не трогая остальные настройки */
+  $("proj-menu-onec").addEventListener("change", () => {
+    if (!current) return;
+    const name = current, on = $("proj-menu-onec").checked;
+    fetch("/api/projects/onec", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, onec: on })
+    }).then(r => r.json()).then(d => {
+      if (!d.ok) { $("status").textContent = "Не удалось сохранить: " + (d.error || "ошибка"); return; }
+      const s = session(name); s.onec = on;   // для активного чата — сразу
+      if (currentKey === name) renderTools();
+      $("status").textContent = on ? "Проект «" + name + "»: режим 1С включён." : "Проект «" + name + "»: режим 1С выключен.";
+    }).catch(e => { $("status").textContent = "Ошибка: " + e; });
+  });
 
   let repoTarget = null;
   window.openGitRepoDialog = function (name) {
@@ -2048,7 +2150,16 @@ async function deleteProject(name) {
     closeMenu();
     if (act === "open") openProjectFolder(name);
     else if (act === "repo") openGitRepoDialog(name);
-    else if (act === "compact") compactProject(name);
+    else if (act === "rules") {
+      fetch("/api/projects/rules", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name })
+      }).then(r => r.json()).then(d => {
+        if (d.ok) $("status").textContent = "Правила проекта «" + name + "» открыты (файл Правила.md).";
+        else $("status").textContent = "Не удалось открыть правила: " + (d.error || "ошибка");
+      }).catch(e => { $("status").textContent = "Ошибка: " + e; });
+    }
+    else if (act === "export") window.krabExportChat && window.krabExportChat(name);
     else if (act === "delete") deleteProject(name);
   });
 })();
@@ -2058,6 +2169,7 @@ async function switchTo(key) {
   currentKey = key;
   localStorage.setItem("selagent-last", key);
   s.unread = false;
+  if (window.krabTaskbar) window.krabTaskbar();   // результат открыт — значок можно погасить
   if (firstSwitch && s.project && !s.loaded) {
     try {
       const res = await fetch("/api/projects");
@@ -2080,6 +2192,7 @@ async function switchTo(key) {
       s.fullAutonomy = p.settings.full_autonomy;
       s.webAccess = !!p.settings.web_access;
       s.autoCode = p.settings.auto_code !== false;
+      s.onec = !!p.settings.onec;
       s.loaded = true;
       const h = await fetch("/api/chat_history?project=" + encodeURIComponent(s.project));
       const hd = await h.json();
@@ -2214,6 +2327,7 @@ function openSettingsModal() {
     $("set-git-user").value = d.git_user || "";
     $("set-git-pass").value = "";   // пусто = не менять сохранённый пароль/токен
     $("badge-git").style.display = d.has_git_pass ? "" : "none";
+    $("set-bsl-cmd").value = d.bsl_cmd || "";
     syncProxyFields();
   }).catch(() => {});
   $("settings-overlay").style.display = "flex";
@@ -2253,7 +2367,8 @@ $("settings-save").onclick = async () => {
     stream_stall_timeout: parseFloat(($("set-stall-timeout").value || "").replace(",", ".")) || null,
     git_cmd: $("set-git-cmd").value.trim(),
     git_user: $("set-git-user").value.trim(),
-    git_pass: $("set-git-pass").value
+    git_pass: $("set-git-pass").value,
+    bsl_cmd: $("set-bsl-cmd").value.trim()
   };
   const btn = $("settings-save");
   btn.disabled = true;
@@ -2369,6 +2484,7 @@ input.addEventListener("keydown", (e) => {
   }
   sc.webAccess = localStorage.getItem("krab-web") === "1";
   sc.autoCode = localStorage.getItem("krab-auto-code") !== "0";   // по умолчанию включено
+  sc.onec = localStorage.getItem("krab-onec") === "1";
   renderTools();
   applyTempUI(sc);
   applyModeUI(sc);
@@ -2511,9 +2627,9 @@ window.krabUsage = function (s, usage) {
     };
   }
 
-  /* --- экспорт чата в Markdown --- */
-  $("btn-export").onclick = () => {
-    const s = cur();
+  /* --- экспорт чата в Markdown (кнопка — в меню проекта-шестерёнке) --- */
+  function exportChatMd(key) {
+    const s = session(key || currentKey);
     const name = s.project || "Черновой чат";
     const lines = ["# " + name + " — КРАБ", "", "Экспорт: " + new Date().toLocaleString("ru-RU"), ""];
     let n = 0;
@@ -2531,6 +2647,14 @@ window.krabUsage = function (s, usage) {
     a.click();
     setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
     $("status").textContent = "Чат сохранён в файл " + a.download + " (папка «Загрузки»).";
+  }
+  window.krabExportChat = exportChatMd;
+
+  /* --- «Сжать» в шапке: компакт текущего проекта --- */
+  $("btn-compact").onclick = () => {
+    const s = cur();
+    if (!s.project) { $("status").textContent = "Сжимать нечего: это черновик. Сжать можно проект — шестерёнка в его строке."; return; }
+    compactProject(s.project);
   };
 
   /* --- индикатор заполнения контекста --- */
@@ -2700,6 +2824,7 @@ window.krabUsage = function (s, usage) {
     sc.fullAutonomy = localStorage.getItem("selagent-mode") === "full";
     sc.webAccess = localStorage.getItem("krab-web") === "1";
     sc.autoCode = localStorage.getItem("krab-auto-code") !== "0";
+    sc.onec = localStorage.getItem("krab-onec") === "1";
     showSessionView(sc);
     syncModelUI(sc);
     renderTools();

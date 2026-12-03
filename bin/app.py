@@ -94,6 +94,9 @@ API_RETRY_ATTEMPTS = 3    # попыток запроса к модели при
 API_RETRY_BASE_DELAY = 3  # сек ожидания перед повтором (растёт с номером попытки)
 LOOP_WARN_REPEATS = 4     # одинаковый вызов инструментов N раз подряд — напоминание модели
 LOOP_FORCE_REPEATS = 6    # ...— принудительный итог (защита от зацикливания)
+TOOL_CHARS_WARN = 150_000   # суммарный объём результатов инструментов за ход — напоминание
+TOOL_CHARS_FORCE = 300_000  # ...— принудительный итог (спасение контекста от постраничного чтения)
+LENGTH_MAX_CONTINUES = 2    # сколько раз автоматически просить модель продолжить обрезанный ответ
 
 app = FastAPI(title="КРАБ")
 
@@ -228,6 +231,7 @@ class SettingsSaveRequest(BaseModel):
     git_cmd: str = ""    # путь к git.exe; пусто — не менять
     git_user: str = ""   # логин Gitea/GitHub; пусто — не менять
     git_pass: str = ""   # пароль/токен; пусто — не менять (сохраняется зашифрованным)
+    bsl_cmd: str = ""    # путь к bsl-language-server.exe; пусто — не менять
 
 
 def _update_env_file(updates):
@@ -266,6 +270,7 @@ def get_settings():
         "git_cmd": (os.getenv("GIT_CMD", "") or "").strip(),
         "git_user": (os.getenv("GIT_USER", "") or "").strip(),
         "has_git_pass": bool((os.getenv("GIT_PASS", "") or "").strip()),
+        "bsl_cmd": (os.getenv("BSL_LS_CMD", "") or "").strip(),
         "lan_exposed": lan_exposed(),
         "bind_host": _bind_host(),
     }
@@ -329,6 +334,9 @@ def save_settings(req: SettingsSaveRequest):
         if req.git_pass.strip():
             updates["GIT_PASS"] = "dpapi:" + dpapi_encrypt(req.git_pass.strip())
             apply_env["GIT_PASS"] = updates["GIT_PASS"]  # иначе перезапуск унаследует старый пароль
+        if req.bsl_cmd.strip():
+            updates["BSL_LS_CMD"] = req.bsl_cmd.strip()
+            apply_env["BSL_LS_CMD"] = req.bsl_cmd.strip()
         # порт при первом сохранении записывается в .env, чтобы его было видно и можно было поменять
         env_path = BASE_DIR / ".env"
         env_text = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
@@ -1189,7 +1197,14 @@ def history_file(name):
     return os.path.join(project_dir(name), "chat_history.json")
 
 
-def _system_prompt(base_ws, project):
+def _system_prompt(base_ws, project, onec=False, rules_text=""):
+    """Собирает системный промпт: общие правила + описание рабочей папки/проекта."""
+    extra_sections = ""
+    if onec:
+        extra_sections += ONEC_RULES_SECTION
+    if rules_text:
+        extra_sections += ("- Правила проекта (файл Правила.md — живой свод требований проекта; ты можешь "
+                           "пополнять его сами, см. правила в нём):\n---\n%s\n---\n") % rules_text
     if project:
         workspace_section = (
             "- У чата есть привязанный проект: «%s». Корневая папка проекта: %s\n"
@@ -1212,7 +1227,74 @@ def _system_prompt(base_ws, project):
         workspace_section=workspace_section,
         image_section=image_section,
         today=datetime.now().strftime("%d.%m.%Y"),
-    )
+    ) + extra_sections
+
+
+RULES_FILE_NAME = "Правила.md"
+_RULES_SEED = """# Правила проекта
+
+Этот файл — живой свод правил и знаний проекта. Агент читает его перед каждой работой и обязан соблюдать.
+
+## Как агенту вести этот файл
+- Сам пополняй раздел «Требования и соглашения»: записывай устойчивые требования пользователя,
+  выявленные в работе (соглашения по коду и терминам, структура решения, предпочтения форматов) —
+  кратко, один факт на строку-две, без пересказа переписки.
+- Записывай только постоянные правила проекта, а не разовые поручения из конкретного сообщения.
+- Чужие пункты не удаляй; устаревшее — аккуратно поправь, пометив дату (ГГГГ-ММ-ДД).
+- При конфликте пунктов файла с общими привычками — следуй файлу.
+- Держи файл экономным: он попадает в контекст каждой задачи.
+
+## Требования и соглашения
+- (пока пусто — агент дополняет по мере работы)
+"""
+
+
+def _rules_file(name):
+    return os.path.join(project_dir(name), RULES_FILE_NAME)
+
+
+def _ensure_rules_md(project):
+    """Создаёт Правила.md проекта при первом обращении, возвращает путь."""
+    path = _rules_file(project)
+    if not os.path.exists(path):
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(_RULES_SEED)
+        log.info("создан файл правил проекта: %s", path)
+    return path
+
+
+def _read_rules_md(project, max_chars=8000):
+    """Текст правил проекта для системного промпта (файл создаётся при первом обращении)."""
+    if not project:
+        return ""
+    try:
+        path = _ensure_rules_md(project)
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read().strip()
+        if not text:
+            return ""
+        if len(text) > max_chars:
+            text = text[:max_chars] + "\n… (файл Правила.md длиннее — прочитай целиком, если нужны остальные правила)"
+        return text
+    except Exception:
+        log.exception("не удалось прочитать Правила.md проекта %r", project)
+        return ""
+
+
+# Блок для галочки «Проект 1С»: правила работы с кодом 1С
+ONEC_RULES_SECTION = """
+- Проект ведётся на платформе 1С:Предприятие — соблюдай «Стандарты разработки 1С» (ИТС):
+  - код на встроенном языке (BSL): русские имена процедур, переменных и реквизитов, осмысленные имена,
+    обязательные комментарии к неочевидным участкам;
+  - по умолчанию предполагай управляемые формы и БСП (общие модули подсистемы БСП) там, где это уместно;
+  - в запросах: явный список полей (без «*»), параметры через «Запрос.УстановитьПараметр», учёт
+    производительности (без лишних соединений и циклов по результату запроса);
+  - не выдумывай имена метаданных: сверяйся с выгрузкой конфигурации в рабочей папке (search_in_files,
+    list_workspace_files) или спроси пользователя;
+  - версии платформы, конфигурации и режим совместимости уточняй у пользователя, если они не в Правилах проекта;
+  - выдавай код фрагментами с точным указанием объекта, модуля и процедуры для вставки (конфигуратор/EDT);
+  - если доступен инструмент bsl_check — проверяй синтаксис написанных модулей до выдачи пользователю.
+"""
 
 
 # ---------------------------------------------------------------------------
@@ -1220,6 +1302,10 @@ def _system_prompt(base_ws, project):
 # ---------------------------------------------------------------------------
 
 def execute_tool(name, arguments_json, project="", full_autonomy=False, web_access=False):
+    if name in tools.BSL_TOOL_NAMES and not (project and _load_project_settings(project).get("onec")):
+        log.warning("tool=%s отклонён: галочка «Проект 1С» выключена", name)
+        return json.dumps({"error": "Инструмент %s доступен только в проектах с включённой галочкой "
+                                    "«Проект 1С». Сообщи пользователю." % name}, ensure_ascii=False)
     if name in tools.WEB_TOOL_NAMES and not web_access:
         log.warning("tool=%s отклонён: доступ в интернет выключен", name)
         return json.dumps({"error": "Инструмент %s недоступен: пользователь не включил «Доступ в интернет». "
@@ -1410,6 +1496,8 @@ async def agent_stream(payload):
     web_access = bool(payload.get("web_access", False))
     auto_code = bool(payload.get("auto_code", True))
     project = valid_project_name(payload.get("project") or "") or ""
+    # «Проект 1С»: для проекта — из его настроек, для черновика — из галочки сессии
+    onec = bool(payload.get("onec", False)) or bool(project and _load_project_settings(project).get("onec"))
 
     if not _secrets["api_key"]:
         yield sse("error", {"message": "Не задан API-ключ. Откройте настройки (шестерёнка справа вверху), "
@@ -1433,8 +1521,9 @@ async def agent_stream(payload):
         yield sse("done", {"messages": [], "cost_total": 0})
         return
 
-    full_history = [{"role": "system", "content": _system_prompt(tools.base_workspace_path(), project)}] + history
-    tools_schemas = tools.get_tools(full_autonomy, web_access)
+    full_history = [{"role": "system", "content": _system_prompt(tools.base_workspace_path(), project,
+                                                                onec=onec, rules_text=_read_rules_md(project))}] + history
+    tools_schemas = tools.get_tools(full_autonomy, web_access, onec)
     client = build_async_client()
     new_messages = []
 
@@ -1476,6 +1565,18 @@ async def agent_stream(payload):
         log.warning("поток прерван клиентом (кнопка Стоп / закрытие страницы)")
         raise
     finally:
+        # история сохраняется при ЛЮБОМ исходе — нормальный финал, ошибка, «Стоп», обрыв:
+        # частичная работа не пропадает при перезапуске программы
+        if project:
+            try:
+                hf = history_file(project)
+                os.makedirs(os.path.dirname(hf), exist_ok=True)
+                with open(hf, "w", encoding="utf-8") as f:
+                    json.dump([_text_only(m) for m in full_history[1:]], f,
+                              ensure_ascii=False, indent=2)  # без системного промпта и без картинок
+                log.info("история чата сохранена: %s (%d сообщений)", hf, len(full_history) - 1)
+            except Exception:
+                log.exception("не удалось сохранить историю чата")
         try:
             await client.close()
         except Exception:
@@ -1518,6 +1619,9 @@ async def _run_agent_loop(client, model, temperature, full_autonomy, project,
     cost_total = 0.0
     last_call_sig = None   # сигнатура последнего набора вызовов инструментов (анти-зацикливание)
     same_call_count = 0    # сколько итераций подряд повторяется один и тот же набор вызовов
+    tool_chars_total = 0   # суммарный объём результатов инструментов за ход (объёмный страж)
+    volume_warned = False  # объёмное напоминание уже отдано
+    length_continues = 0   # сколько раз уже продолжали обрезанный по длине ответ
 
     iteration = 0
     while True:  # без лимита: цикл завершает модель финальным ответом, «Стоп» или сторож тишины
@@ -1659,10 +1763,32 @@ async def _run_agent_loop(client, model, temperature, full_autonomy, project,
 
         assistant_content = "".join(content_acc).strip()
 
-        # Контекст переполнен: выполнение возможно обрезанных вызовов невозможно — понятная ошибка
+        # finish_reason == "length" — модель упёрлась в ЛИМИТ ДЛИНЫ ОДНОГО ОТВЕТА (max_tokens;
+        # у reasoning-моделей в него входят и рассуждения), а НЕ в контекст: контекстное окно —
+        # другое ограничение, и его переполнение обычно приходит ошибкой 400 до стрима.
+        # Поэтому: автоматически просим продолжить, а не пугаем «переполнением» и не обрываем ход.
         if finish_reason == "length":
-            log.error("переполнен контекст модели %s (итерация %d)", model, iteration)
-            yield sse("error", {"message": "Контекст модели переполнен (лимит токенов). Сожмите проект (кнопка «Сжать проект») или начните новый чат."})
+            if length_continues < LENGTH_MAX_CONTINUES:
+                length_continues += 1
+                log.warning("модель %s упёрлась в лимит длины ответа (итерация %d) — продолжаю %d/%d",
+                            model, iteration, length_continues, LENGTH_MAX_CONTINUES)
+                yield sse("notice", {"message": "Модель достигла лимита длины одного ответа — прошу продолжить (%d/%d)..."
+                                      % (length_continues, LENGTH_MAX_CONTINUES)})
+                full_history.append({"role": "assistant", "content": assistant_content or "…"})
+                full_history.append({"role": "user", "content": "Продолжай ровно с места обрыва, не повторяя уже сказанное."})
+                continue
+            # продолжения исчерпаны
+            if assistant_content:
+                final_msg = {"role": "assistant", "content": assistant_content}
+                full_history.append(final_msg)
+                new_messages.append(final_msg)
+                yield sse("notice", {"message": "Модель несколько раз упёрлась в лимит длины одного ответа — "
+                                                "ход завершён с частичным результатом. Разбейте задачу на части."})
+                break
+            log.error("модель %s не смогла начать ответ (лимит длины, итерация %d)", model, iteration)
+            yield sse("error", {"message": "Модель несколько раз упёрлась в лимит длины одного ответа, не успев "
+                                           "начать текст. Упростите запрос или уменьшите объём (лимит ответа "
+                                           "модели, а не контекста)."})
             yield sse("done", {"messages": new_messages, "cost_total": cost_total})
             return
 
@@ -1682,6 +1808,8 @@ async def _run_agent_loop(client, model, temperature, full_autonomy, project,
             }
             full_history.append(assistant_msg)
             new_messages.append(assistant_msg)
+            force_summary = False
+            executed_ids = set()
             for tc in tc_list:
                 yield sse("tool_start", {"id": tc["id"], "name": tc["name"], "arguments": tc["arguments"] or "{}"})
                 # --- подтверждение выполнения кода ---
@@ -1741,9 +1869,56 @@ async def _run_agent_loop(client, model, temperature, full_autonomy, project,
                     tool_task.cancel()
                     raise
                 yield sse("tool_result", {"id": tc["id"], "name": tc["name"], "result": result})
-                full_history.append({"role": "tool", "tool_call_id": tc["id"],
-                                     "content": _clip_tool_result(result)})
-                new_messages.append({"role": "tool", "tool_call_id": tc["id"], "content": _clip_tool_result(result)})
+                clipped = _clip_tool_result(result)
+                full_history.append({"role": "tool", "tool_call_id": tc["id"], "content": clipped})
+                new_messages.append({"role": "tool", "tool_call_id": tc["id"], "content": clipped})
+                executed_ids.add(tc["id"])
+                tool_chars_total += len(clipped)
+
+                # --- объёмный страж: постраничное чтение больших файлов сжигает контекст ---
+                if tool_chars_total >= TOOL_CHARS_FORCE:
+                    force_summary = True
+                    break
+                if tool_chars_total >= TOOL_CHARS_WARN and not volume_warned:
+                    volume_warned = True
+                    nudge = ("Служебное напоминание: результаты инструментов уже заняли очень много контекста. "
+                             "Прекрати постраничное чтение больших файлов: используй search_in_files для точечного "
+                             "поиска, читай только нужные фрагменты или подводи итог.")
+                    full_history.append({"role": "user", "content": nudge})
+                    new_messages.append({"role": "user", "content": nudge})
+                    log.warning("объёмный страж: %d симв. результатов — напоминание модели", tool_chars_total)
+
+            if force_summary:
+                log.warning("объёмный страж: результатов инструментов %d симв. — принудительный итог", tool_chars_total)
+                # невыполненные вызовы закрываем синтетическими результатами — иначе API не примет историю
+                for tc in tc_list:
+                    if tc["id"] in executed_ids:
+                        continue
+                    note = json.dumps({"error": "Вызов не выполнен: превышен объём промежуточных данных, идёт подведение итога."},
+                                      ensure_ascii=False)
+                    yield sse("tool_result", {"id": tc["id"], "name": tc["name"], "result": note})
+                    full_history.append({"role": "tool", "tool_call_id": tc["id"], "content": note})
+                    new_messages.append({"role": "tool", "tool_call_id": tc["id"], "content": note})
+                yield sse("notice", {"message": "Результаты инструментов заняли слишком много контекста — запрашиваю итог работы."})
+                full_history.append({"role": "user", "content": "Результаты инструментов уже заняли слишком много контекста. "
+                                                               "Больше инструменты не вызывай — подведи итог сделанной работы: "
+                                                               "что сделано, какие файлы созданы или изменены, что осталось."})
+                final_msg = {"role": "assistant", "content": ""}
+                text_acc = []
+                try:
+                    async for ev, payload in _stream_final(client, model, temperature, full_history):
+                        if ev == "text":
+                            text_acc.append(payload["content"])
+                        yield sse(ev, payload)
+                    final_msg = {"role": "assistant", "content": "".join(text_acc).strip()
+                                 or "Итог не получен: превышен объём промежуточных данных. Повторите запрос."}
+                except Exception as e:
+                    log.warning("итог после объёмного стража не получен: %s", e)
+                    yield sse("error", {"message": "Не удалось получить итог: %s" % str(e)[:400]})
+                    final_msg = {"role": "assistant", "content": "Итог не получен: превышен объём промежуточных данных. Повторите запрос."}
+                full_history.append(final_msg)
+                new_messages.append(final_msg)
+                break
 
             # --- защита от зацикливания: один и тот же набор вызовов раз за разом ---
             sig = tuple("%s %s" % (tc["name"], tc["arguments"] or "") for tc in tc_list)
@@ -1805,19 +1980,6 @@ async def _run_agent_loop(client, model, temperature, full_autonomy, project,
         new_messages.append(final_msg)
         break
 
-    # Автосохранение истории чата в папку проекта
-    if project:
-        try:
-            hf = history_file(project)
-            os.makedirs(os.path.dirname(hf), exist_ok=True)
-            with open(hf, "w", encoding="utf-8") as f:
-                json.dump([_text_only(m) for m in full_history[1:]], f,
-                          ensure_ascii=False, indent=2)  # без системного промпта и без картинок
-            log.info("история чата сохранена: %s (%d сообщений)", hf, len(full_history) - 1)
-        except Exception as e:
-            log.error("не удалось сохранить историю чата: %s", e)
-            yield sse("notice", {"message": "Не удалось сохранить историю чата: %s" % e})
-
     yield sse("done", {"messages": new_messages, "cost_total": cost_total})
 
 
@@ -1832,6 +1994,7 @@ class ChatRequest(BaseModel):
     full_autonomy: bool = False
     web_access: bool = False
     auto_code: bool = True
+    onec: bool = False
     project: str = ""
 
 
@@ -2596,11 +2759,13 @@ def _load_project_settings(name):
             "auto_code": bool(data.get("auto_code", True)) if ver >= 2 else True,
             # git-репозиторий проекта: адрес Gitea/GitHub; пусто — проект без репозитория
             "git_repo": str(data.get("git_repo", "")),
+            # режим «Проект 1С»: правила 1С в промпте + инструмент bsl_check
+            "onec": bool(data.get("onec", False)),
             # параметр restrict_outside устарел и не используется: песочница включена всегда
         }
     except Exception:
         return {"model": "", "temperature": 0.4, "full_autonomy": False,
-                "web_access": False, "auto_code": True, "git_repo": ""}
+                "web_access": False, "auto_code": True, "git_repo": "", "onec": False}
 
 
 class SettingsRequest(BaseModel):
@@ -2610,6 +2775,7 @@ class SettingsRequest(BaseModel):
     full_autonomy: bool = False
     web_access: bool = False
     auto_code: bool = True
+    onec: bool | None = None     # «Проект 1С»; None — не менять (старые клиенты не затирают галочку)
     git_repo: str | None = None  # адрес git-репозитория; None — не менять
 
 
@@ -2630,6 +2796,7 @@ def save_project_settings(req: SettingsRequest):
             "full_autonomy": bool(req.full_autonomy),
             "web_access": bool(req.web_access),
             "auto_code": bool(req.auto_code),
+            "onec": _load_project_settings(name).get("onec", False) if req.onec is None else bool(req.onec),
             "git_repo": git_repo,
         }
         with open(_settings_file(name), "w", encoding="utf-8") as f:
@@ -2648,11 +2815,12 @@ class GitRepoRequest(BaseModel):
 
 @app.get("/api/projects/git")
 def get_project_git(name: str = ""):
-    """Адрес git-репозитория проекта (для диалога «Репозиторий»)."""
+    """Адрес git-репозитория и флаг «Проект 1С» (для меню шестерёнки)."""
     info, err = _get_project_or_error(name)
     if err:
         return err
-    return {"ok": True, "name": info[0], "git_repo": _load_project_settings(info[0]).get("git_repo", "")}
+    st = _load_project_settings(info[0])
+    return {"ok": True, "name": info[0], "git_repo": st.get("git_repo", ""), "onec": bool(st.get("onec"))}
 
 
 @app.post("/api/projects/git")
@@ -2674,6 +2842,30 @@ def save_project_git(req: GitRepoRequest):
         return {"ok": True, "git_repo": url}
     except Exception as e:
         log.exception("ошибка сохранения git-репозитория проекта %r", checked)
+        return JSONResponse(status_code=500, content={"ok": False, "error": str(e)[:300]})
+
+
+class OneCRequest(BaseModel):
+    name: str
+    onec: bool = False
+
+
+@app.post("/api/projects/onec")
+def save_project_onec(req: OneCRequest):
+    """Сохраняет только галочку «Проект 1С» проекта (остальные настройки не трогает)."""
+    info, err = _get_project_or_error(req.name)
+    if err:
+        return err
+    checked = info[0]
+    try:
+        st = _load_project_settings(checked)
+        st["onec"] = bool(req.onec)
+        with open(_settings_file(checked), "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False, indent=2)
+        log.info("проект %s: режим «Проект 1С» = %s", checked, st["onec"])
+        return {"ok": True, "onec": st["onec"]}
+    except Exception as e:
+        log.exception("ошибка сохранения флага 1С проекта %r", checked)
         return JSONResponse(status_code=500, content={"ok": False, "error": str(e)[:300]})
 
 
@@ -2758,6 +2950,26 @@ def _focus_explorer_window(folder_name, wait_seconds=3.0):
         keybd_event(0x12, 0, 2, 0)   # ALT up
 
 
+@app.post("/api/projects/rules")
+def open_project_rules(req: ProjectRequest):
+    """Открывает Правила.md проекта в программе по умолчанию для .md (создаёт при отсутствии)."""
+    info, err = _get_project_or_error(req.name)
+    if err:
+        return err
+    checked, pdir = info
+    try:
+        path = _ensure_rules_md(checked)
+        if hasattr(os, "startfile"):
+            os.startfile(path)
+        else:
+            subprocess.Popen(["xdg-open", path])
+        log.info("открыты правила проекта: %s", path)
+        return {"ok": True}
+    except Exception as e:
+        log.error("не удалось открыть Правила.md проекта %r: %s", checked, e)
+        return JSONResponse(status_code=500, content={"ok": False, "error": str(e)[:300]})
+
+
 @app.post("/api/projects/delete")
 def delete_project(req: ProjectRequest):
     info, err = _get_project_or_error(req.name)
@@ -2793,6 +3005,8 @@ def create_project(req: ProjectRequest):
         moved = _move_draft_to(project_dir(name))
         if moved:
             log.info("проект %s: из черновика перенесено файлов: %d", name, moved)
+        # свод правил проекта — создаём сразу при создании (если не приехал из черновика)
+        _ensure_rules_md(name)
         if req.messages:
             history = [{"role": m.get("role"), "content": m.get("content")}
                        for m in req.messages
