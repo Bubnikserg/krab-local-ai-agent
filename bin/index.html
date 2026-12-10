@@ -272,6 +272,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 @keyframes brain-spin { 0% { transform: rotate(0deg) scale(1); } 50% { transform: rotate(180deg) scale(1.15); } 100% { transform: rotate(360deg) scale(1); } }
 .raw-stream { white-space: pre-wrap; }
 .turn-footer { margin-top: 10px; font-size: 12px; color: var(--muted); display: flex; gap: 14px; align-items: center; }
+.token-badge { background: var(--accent-soft); color: var(--accent); border-radius: 20px; padding: 2px 10px; font-variant-numeric: tabular-nums; }
 .cost-badge { background: var(--accent-soft); color: var(--accent); border-radius: 20px; padding: 2px 10px; font-variant-numeric: tabular-nums; }
 .notice { border-left: 3px solid var(--accent); background: var(--accent-soft); padding: 8px 12px; border-radius: 6px; font-size: 13px; margin: 8px 0; }
 .error-box { border-left: 3px solid var(--danger); background: var(--card); padding: 10px 12px; border-radius: 6px; font-size: 13.5px; margin: 8px 0; color: var(--danger); white-space: pre-wrap; }
@@ -1277,6 +1278,9 @@ function handleSse(t, ev, data) {
   }
   if (ev === "usage") {
     if (typeof data.cost === "number") t.cost += data.cost;
+    const u = data.usage || {};
+    if (typeof u.prompt_tokens === "number") t.tokIn = (t.tokIn || 0) + u.prompt_tokens;
+    if (typeof u.completion_tokens === "number") t.tokOut = (t.tokOut || 0) + u.completion_tokens;
     if (data.usage && window.krabUsage) window.krabUsage(t.s, data.usage);
     return;
   }
@@ -1304,9 +1308,16 @@ function handleSse(t, ev, data) {
     t.s.messages.push(...(data.messages || []));
     const cost = (typeof data.cost_total === "number" && data.cost_total > 0) ? data.cost_total : t.cost;
     const tm = (ms) => new Date(ms).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+    // токены: из ответа сервера (за весь ход), иначе — накопленные по событиям usage
+    const tkIn = (typeof data.tokens_in === "number" && data.tokens_in > 0) ? data.tokens_in : (t.tokIn || 0);
+    const tkOut = (typeof data.tokens_out === "number" && data.tokens_out > 0) ? data.tokens_out : (t.tokOut || 0);
+    const tkAll = (typeof data.tokens_total === "number" && data.tokens_total > 0)
+      ? data.tokens_total : (tkIn + tkOut);
     const foot = document.createElement("div");
     foot.className = "turn-footer";
     foot.innerHTML = (cost > 0 ? '<span class="cost-badge">Стоимость: ' + cost.toFixed(6) + " руб.</span>" : "") +
+      (tkAll > 0 ? '<span class="token-badge">Токены: ' + tkIn.toLocaleString("ru-RU") + " вход / " +
+        tkOut.toLocaleString("ru-RU") + " выход / " + tkAll.toLocaleString("ru-RU") + " всего</span>" : "") +
       "<span>Время: " + tm(t.started) + "/" + tm(Date.now()) + "</span>" +
       "<span>Итераций агентского цикла: " + (t.iterCount || 0) + ".</span>";
     t.turn.appendChild(foot);
@@ -2260,23 +2271,35 @@ function fmtRub(v) {
   s = s.replace(/0+$/, "").replace(/\.$/, "");
   return s === "" ? "0" : s;
 }
+function fmtTok(v) {
+  const n = Number(v || 0);
+  if (n >= 1000000) return (n / 1000000).toFixed(2).replace(/\.00$/, "") + " млн";
+  if (n >= 1000) return Math.round(n / 1000).toLocaleString("ru-RU") + " тыс.";
+  return n.toLocaleString("ru-RU");
+}
 function renderSpendTable(el, rows, st) {
-  const cols = [["project", "Проект"], ["model", "Модель"], ["out", "Исходящий"], ["in", "Входящий"], ["total", "Итого"]];
+  const cols = [["project", "Проект"], ["model", "Модель"], ["out", "Исходящий"], ["in", "Входящий"],
+                ["total", "Итого"], ["tokens_out", "Ток. выход"], ["tokens_in", "Ток. вход"]];
   let html = "<table class='spend'><thead><tr>" + cols.map(([k, t]) => {
     const arrow = st.key === k ? (st.dir === 1 ? " ▲" : " ▼") : "";
     return "<th data-k='" + k + "'>" + t + arrow + "</th>";
   }).join("") + "</tr></thead><tbody>";
   if (!rows.length) {
-    html += "<tr><td colspan='5' style='color:var(--muted)'>Нет расходов</td></tr>";
+    html += "<tr><td colspan='7' style='color:var(--muted)'>Нет расходов</td></tr>";
   }
-  let sum = 0;
+  let sum = 0, sumIn = 0, sumOut = 0;
   rows.forEach(r => {
     sum += r.total;
+    sumIn += r.tokens_in || 0;
+    sumOut += r.tokens_out || 0;
     html += "<tr><td>" + escapeHtml(r.project || "—") + "</td><td>" + escapeHtml(r.model || "—") +
       "</td><td class='num'>" + fmtRub(r.out) + "</td><td class='num'>" + fmtRub(r.in) +
-      "</td><td class='num'>" + fmtRub(r.total) + "</td></tr>";
+      "</td><td class='num'>" + fmtRub(r.total) +
+      "</td><td class='num'>" + fmtTok(r.tokens_out) +
+      "</td><td class='num'>" + fmtTok(r.tokens_in) + "</td></tr>";
   });
-  html += "<tr class='sumrow'><td colspan='4'>ИТОГО</td><td class='num'>" + fmtRub(sum) + "</td></tr></tbody></table>";
+  html += "<tr class='sumrow'><td colspan='4'>ИТОГО</td><td class='num'>" + fmtRub(sum) +
+    "</td><td class='num'>" + fmtTok(sumOut) + "</td><td class='num'>" + fmtTok(sumIn) + "</td></tr></tbody></table>";
   el.innerHTML = html;
   el.querySelectorAll("th").forEach(th => {
     th.onclick = () => {

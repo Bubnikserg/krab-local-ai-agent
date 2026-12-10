@@ -22,9 +22,11 @@ __pycache__/
 .DS_Store
 Thumbs.db
 desktop.ini
+Правила.md
 
 # Артефакты песочницы и локальных тестов (создаются при работе/отладке)
 .mplcache/
 _sandbox_ws/
 _sandbox_*.py
 _sandbox_*.json
+.trash/

@@ -443,8 +443,8 @@ def _archive_old_months():
         _save_spending(keep)
 
 
-def record_spending(project, model, cost_in, cost_out, cost_total):
-    if not cost_total or cost_total <= 0:
+def record_spending(project, model, cost_in, cost_out, cost_total, tokens_in=0, tokens_out=0):
+    if (not cost_total or cost_total <= 0) and not (tokens_in or tokens_out):
         return
     with _spending_lock:
         try:
@@ -456,6 +456,8 @@ def record_spending(project, model, cost_in, cost_out, cost_total):
                 "in": round(cost_in, 8),
                 "out": round(cost_out, 8),
                 "total": round(cost_total, 8),
+                "tokens_in": int(tokens_in or 0),
+                "tokens_out": int(tokens_out or 0),
             })
             _save_spending(entries)
             _archive_old_months()
@@ -472,10 +474,13 @@ def _aggregate_spending(entries):
     agg = {}
     for e in entries:
         k = (e.get("project") or "—", e.get("model") or "—")
-        a = agg.setdefault(k, {"project": k[0], "model": k[1], "in": 0.0, "out": 0.0, "total": 0.0})
+        a = agg.setdefault(k, {"project": k[0], "model": k[1], "in": 0.0, "out": 0.0, "total": 0.0,
+                               "tokens_in": 0, "tokens_out": 0})
         a["in"] += e.get("in", 0)
         a["out"] += e.get("out", 0)
         a["total"] += e.get("total", 0)
+        a["tokens_in"] += e.get("tokens_in", 0) or 0
+        a["tokens_out"] += e.get("tokens_out", 0) or 0
     return sorted(agg.values(), key=lambda x: -x["total"])
 
 
@@ -903,6 +908,9 @@ def _media_prompt(messages_in):
 
 
 async def _run_media_generation(client, model, kind, prompt, project, full_history, new_messages):
+    cost_total = 0.0
+    tokens_in = tokens_out = tokens_total = 0
+
     """Один запрос к image/video-модели: сохраняет файл(ы) и отвечает ссылками в чат."""
     noun = "изображение" if kind == "image" else "видео"
     yield sse("notice", {"message": "Генерирую %s (%s), это может занять несколько минут..." % (noun, model)})
@@ -935,22 +943,24 @@ async def _run_media_generation(client, model, kind, prompt, project, full_histo
             user_msg = "Ошибка генерации %s (400): %s" % (noun, msg[:800])
         log.error("генерация %s не удалась: %s", noun, msg)
         yield sse("error", {"message": user_msg})
-        yield sse("done", {"messages": new_messages, "cost_total": 0.0})
+        yield sse("done", {"messages": new_messages, "cost_total": 0.0,
+                           "tokens_in": tokens_in, "tokens_out": tokens_out, "tokens_total": tokens_total})
         return
     except Exception as e:
         log.exception("генерация %s не удалась", noun)
         yield sse("error", {"message": "Ошибка генерации %s: %s: %s" % (noun, type(e).__name__, str(e)[:800])})
-        yield sse("done", {"messages": new_messages, "cost_total": 0.0})
+        yield sse("done", {"messages": new_messages, "cost_total": 0.0,
+                           "tokens_in": tokens_in, "tokens_out": tokens_out, "tokens_total": tokens_total})
         return
 
-    # Стоимость генерации (usage.cost в рублях — как у chat-моделей)
-    cost_total = 0.0
+    # Стоимость генерации (usage.cost в рублях — как у chat-моделей) и токены
     usage_json = _usage_to_json(getattr(resp, "usage", None))
     if usage_json:
         ci, co, ct = _cost_parts(usage_json)
         cost_total = ct
-        if ct:
-            record_spending(project, model, ci, co, ct)
+        tokens_in, tokens_out, tokens_total = _token_parts(usage_json)
+        if ct or tokens_in or tokens_out:
+            record_spending(project, model, ci, co, ct, tokens_in, tokens_out)
         yield sse("usage", usage_json)
 
     try:
@@ -994,14 +1004,16 @@ async def _run_media_generation(client, model, kind, prompt, project, full_histo
                 new_messages.append({"role": "assistant", "content": text})
                 full_history.append(new_messages[-1])
                 yield sse("text", {"content": text})
-                yield sse("done", {"messages": new_messages, "cost_total": cost_total})
+                yield sse("done", {"messages": new_messages, "cost_total": cost_total,
+                           "tokens_in": tokens_in, "tokens_out": tokens_out, "tokens_total": tokens_total})
                 return
         if not links:
             raise RuntimeError("в ответе нет изображения" if kind == "image" else "в ответе нет ссылки на видео")
     except Exception as e:
         log.exception("не удалось обработать ответ %s-модели", kind)
         yield sse("error", {"message": "Не удалось обработать ответ модели: %s" % str(e)[:400]})
-        yield sse("done", {"messages": new_messages, "cost_total": cost_total})
+        yield sse("done", {"messages": new_messages, "cost_total": cost_total,
+                           "tokens_in": tokens_in, "tokens_out": tokens_out, "tokens_total": tokens_total})
         return
 
     lines = ["Готово! %s сохранено в папку проекта:\n" % noun.capitalize()]
@@ -1020,7 +1032,8 @@ async def _run_media_generation(client, model, kind, prompt, project, full_histo
     yield sse("text", {"content": reply})
     log.info("%s готово: %s (%.1f сек, %.6f руб.)", noun, ", ".join(r for r, _ in links),
              time.monotonic() - t0, cost_total)
-    yield sse("done", {"messages": new_messages, "cost_total": cost_total})
+    yield sse("done", {"messages": new_messages, "cost_total": cost_total,
+                           "tokens_in": tokens_in, "tokens_out": tokens_out, "tokens_total": tokens_total})
 
 
 # ---------------------------------------------------------------------------
@@ -1382,6 +1395,24 @@ def _usage_to_json(usage):
     return {"cost": cost, "usage": data or None}
 
 
+def _token_parts(usage_json):
+    """(входящие, исходящие, всего) токенов из usage."""
+    usage = (usage_json or {}).get("usage") or {}
+
+    def _i(v):
+        try:
+            return max(0, int(v))
+        except (TypeError, ValueError):
+            return 0
+
+    tin = _i(usage.get("prompt_tokens"))
+    tout = _i(usage.get("completion_tokens"))
+    total = _i(usage.get("total_tokens"))
+    if not total:
+        total = tin + tout
+    return tin, tout, total
+
+
 def _clip_tool_result(text, limit=20000):
     return text if len(text) <= limit else text[:limit] + "\n... [обрезано]"
 
@@ -1502,7 +1533,8 @@ async def agent_stream(payload):
     if not _secrets["api_key"]:
         yield sse("error", {"message": "Не задан API-ключ. Откройте настройки (шестерёнка справа вверху), "
                                        "вставьте ключ ИИ-роутера Selectel и нажмите «Сохранить и перезапустить»."})
-        yield sse("done", {"messages": [], "cost_total": 0})
+        yield sse("done", {"messages": [], "cost_total": 0,
+                           "tokens_in": 0, "tokens_out": 0, "tokens_total": 0})
         return
 
     limit = _daily_limit()
@@ -1511,14 +1543,16 @@ async def agent_stream(payload):
         if spent >= limit:
             yield sse("error", {"message": "Дневной лимит расходов исчерпан: потрачено %.2f руб. из %.2f руб. "
                                            "Лимит меняется в настройках (шестерёнка)." % (spent, limit)})
-            yield sse("done", {"messages": [], "cost_total": 0})
+            yield sse("done", {"messages": [], "cost_total": 0,
+                           "tokens_in": 0, "tokens_out": 0, "tokens_total": 0})
             return
 
     history = [{"role": m["role"], "content": m["content"]}
                for m in messages_in if m.get("role") in ("user", "assistant") and m.get("content")]
     if not history:
         yield sse("error", {"message": "Пустой запрос: нет сообщения пользователя."})
-        yield sse("done", {"messages": [], "cost_total": 0})
+        yield sse("done", {"messages": [], "cost_total": 0,
+                           "tokens_in": 0, "tokens_out": 0, "tokens_total": 0})
         return
 
     full_history = [{"role": "system", "content": _system_prompt(tools.base_workspace_path(), project,
@@ -1540,7 +1574,8 @@ async def agent_stream(payload):
         prompt = _media_prompt(messages_in)
         if not prompt:
             yield sse("error", {"message": "Опишите в сообщении, что нужно сгенерировать (модель %s — генерация %s)." % (model, "изображений" if kind == "image" else "видео")})
-            yield sse("done", {"messages": [], "cost_total": 0})
+            yield sse("done", {"messages": [], "cost_total": 0,
+                           "tokens_in": 0, "tokens_out": 0, "tokens_total": 0})
             await client.close()
             return
         log.info("старт: model=%s (генерация %s) проект=%s промпт=%d симв.",
@@ -1617,6 +1652,7 @@ async def _run_agent_loop(client, model, temperature, full_autonomy, project,
                           auto_code=True):
     use_stream_options = True
     cost_total = 0.0
+    tokens_in = tokens_out = tokens_total = 0
     last_call_sig = None   # сигнатура последнего набора вызовов инструментов (анти-зацикливание)
     same_call_count = 0    # сколько итераций подряд повторяется один и тот же набор вызовов
     tool_chars_total = 0   # суммарный объём результатов инструментов за ход (объёмный страж)
@@ -1671,24 +1707,28 @@ async def _run_agent_loop(client, model, temperature, full_autonomy, project,
                     continue
                 log.error("API 400 при вызове модели: %s", msg)
                 yield sse("error", {"message": "Ошибка API (400): %s" % msg[:800]})
-                yield sse("done", {"messages": new_messages, "cost_total": cost_total})
+                yield sse("done", {"messages": new_messages, "cost_total": cost_total,
+                           "tokens_in": tokens_in, "tokens_out": tokens_out, "tokens_total": tokens_total})
                 return
             except openai.AuthenticationError as e:
                 log.error("Ошибка аутентификации (ключ Selectel?): %s", e)
                 yield sse("error", {"message": "Ошибка аутентификации: проверьте SELECTEL_API_KEY в .env. %s" % str(e)[:400]})
-                yield sse("done", {"messages": new_messages, "cost_total": cost_total})
+                yield sse("done", {"messages": new_messages, "cost_total": cost_total,
+                           "tokens_in": tokens_in, "tokens_out": tokens_out, "tokens_total": tokens_total})
                 return
             except openai.NotFoundError as e:
                 log.error("Модель не найдена: %s", e)
                 yield sse("error", {"message": "Модель не найдена: %s. %s" % (model, str(e)[:400])})
-                yield sse("done", {"messages": new_messages, "cost_total": cost_total})
+                yield sse("done", {"messages": new_messages, "cost_total": cost_total,
+                           "tokens_in": tokens_in, "tokens_out": tokens_out, "tokens_total": tokens_total})
                 return
             except Exception as e:
                 # транзиторный сбой на старте запроса (5xx шлюза, соединение, 429) — повторяем
                 if attempt >= API_RETRY_ATTEMPTS:
                     log.exception("запрос к модели не удался после %d попыток", attempt)
                     yield sse("error", {"message": "%s: %s" % (type(e).__name__, str(e)[:800])})
-                    yield sse("done", {"messages": new_messages, "cost_total": cost_total})
+                    yield sse("done", {"messages": new_messages, "cost_total": cost_total,
+                           "tokens_in": tokens_in, "tokens_out": tokens_out, "tokens_total": tokens_total})
                     return
                 delay = API_RETRY_BASE_DELAY * attempt
                 log.warning("сбой запроса к модели (попытка %d/%d): %s: %s — повтор через %d сек",
@@ -1738,14 +1778,16 @@ async def _run_agent_loop(client, model, temperature, full_autonomy, project,
                 _sst = "%g" % _stream_stall_timeout()
                 log.error("таймаут чтения потока модели: нет данных дольше %s сек (STREAM_STALL_TIMEOUT)", _sst)
                 yield sse("error", {"message": "Модель молчит дольше %s сек — соединение, вероятно, оборвалось (прокси/сеть). Повторите запрос." % _sst})
-                yield sse("done", {"messages": new_messages, "cost_total": cost_total})
+                yield sse("done", {"messages": new_messages, "cost_total": cost_total,
+                           "tokens_in": tokens_in, "tokens_out": tokens_out, "tokens_total": tokens_total})
                 return
             except Exception as e:
                 # обрыв стрима посреди ответа — транзиторно, повторяем запрос целиком
                 if attempt >= API_RETRY_ATTEMPTS:
                     log.warning("обрыв потока модели после %d попыток: %s: %s", attempt, type(e).__name__, str(e)[:300])
                     yield sse("error", {"message": "Обрыв потока: %s" % str(e)[:500]})
-                    yield sse("done", {"messages": new_messages, "cost_total": cost_total})
+                    yield sse("done", {"messages": new_messages, "cost_total": cost_total,
+                           "tokens_in": tokens_in, "tokens_out": tokens_out, "tokens_total": tokens_total})
                     return
                 log.warning("обрыв потока модели (попытка %d/%d): %s: %s",
                             attempt, API_RETRY_ATTEMPTS, type(e).__name__, str(e)[:300])
@@ -1758,7 +1800,11 @@ async def _run_agent_loop(client, model, temperature, full_autonomy, project,
         if usage_json:
             ci, co, ct = _cost_parts(usage_json)
             cost_total += ct
-            record_spending(project, model, ci, co, ct)  # учёт на каждом вызове модели
+            ti, to, tt = _token_parts(usage_json)
+            tokens_in += ti
+            tokens_out += to
+            tokens_total += tt
+            record_spending(project, model, ci, co, ct, ti, to)  # учёт на каждом вызове модели
             yield sse("usage", usage_json)
 
         assistant_content = "".join(content_acc).strip()
@@ -1789,7 +1835,8 @@ async def _run_agent_loop(client, model, temperature, full_autonomy, project,
             yield sse("error", {"message": "Модель несколько раз упёрлась в лимит длины одного ответа, не успев "
                                            "начать текст. Упростите запрос или уменьшите объём (лимит ответа "
                                            "модели, а не контекста)."})
-            yield sse("done", {"messages": new_messages, "cost_total": cost_total})
+            yield sse("done", {"messages": new_messages, "cost_total": cost_total,
+                           "tokens_in": tokens_in, "tokens_out": tokens_out, "tokens_total": tokens_total})
             return
 
         if tool_calls_acc:
@@ -1980,7 +2027,8 @@ async def _run_agent_loop(client, model, temperature, full_autonomy, project,
         new_messages.append(final_msg)
         break
 
-    yield sse("done", {"messages": new_messages, "cost_total": cost_total})
+    yield sse("done", {"messages": new_messages, "cost_total": cost_total,
+                           "tokens_in": tokens_in, "tokens_out": tokens_out, "tokens_total": tokens_total})
 
 
 # ---------------------------------------------------------------------------

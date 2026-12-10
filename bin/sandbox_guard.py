@@ -161,6 +161,10 @@ else:
         setattr(_shutil, _name, _make2())
 
     # ---------------- subprocess / multiprocessing ----------------
+    # Заглушка должна оставаться КЛАССОМ: часть стандартной библиотеки
+    # (asyncio.windows_utils) делает `class Popen(subprocess.Popen)` — если
+    # подставить вместо модуля функцию, падает сам импорт (а не только запуск).
+    # Поэтому подменяем модуль на объект-пространство имён с настоящими классами.
     class _BlockedModule:
         _msg = ("Песочница КРАБа: запуск внешних процессов запрещён. "
                 "Для работы с файлами и данными используйте Python и инструменты агента.")
@@ -178,7 +182,42 @@ else:
         def __setattr__(self, name, value):
             pass
 
-    _sys.modules["subprocess"] = _BlockedModule()
+    class _BlockedPopen:
+        """Заглушка класса Popen: наследоваться можно, запускать — нельзя."""
+        def __init__(self, *a, **k):
+            raise _SandboxViolation(_BlockedModule._msg)
+
+        def __getattr__(self, name):
+            if name.startswith("__") and name.endswith("__"):
+                raise AttributeError(name)
+            def _blocked(*a, **k):
+                raise _SandboxViolation(_BlockedModule._msg)
+            return _blocked
+
+    class _SubprocessShim:
+        """Модуль-подмена subprocess: атрибуты есть, запуск запрещён."""
+        Popen = _BlockedPopen
+        PIPE = -1
+        STDOUT = -2
+        DEVNULL = -3
+
+        def __init__(self):
+            self._msg = _BlockedModule._msg
+
+        def __getattr__(self, name):
+            if name.startswith("__") and name.endswith("__"):
+                raise AttributeError(name)
+            def _blocked(*a, **k):
+                raise _SandboxViolation(self._msg)
+            return _blocked
+
+        def __call__(self, *a, **k):
+            raise _SandboxViolation(self._msg)
+
+        def __setattr__(self, name, value):
+            pass
+
+    _sys.modules["subprocess"] = _SubprocessShim()
     _sys.modules["multiprocessing"] = _BlockedModule()
 
     # ---------------- ctypes: запрещаем только опасные точки входа ----------------
@@ -207,12 +246,28 @@ else:
     import socket as _socket
     _orig_socket_init = _socket.socket.__init__
     _SOCK_ALLOWED_FAMILIES = set()  # сетевые сокеты запрещены полностью
+    _socketpair_depth = [0]        # глубина вложенности вызова socketpair()
 
     def _guarded_socket_init(self, *args, **kwargs):
+        # socketpair() — ЛОКАЛЬНЫЙ IPC (asyncio用它 для своей «трубы» между потоками),
+        # сеть он не открывает. Поэтому внутри socketpair создание сокета разрешаем.
+        if _socketpair_depth[0] > 0:
+            return _orig_socket_init(self, *args, **kwargs)
         raise _SandboxViolation(
             "Песочница КРАБа: сетевые соединения из исполняемого кода запрещены. "
             "Для загрузки веб-страниц используйте инструмент fetch_url.")
     _socket.socket.__init__ = _guarded_socket_init
+
+    _orig_socketpair = _socket.socketpair
+
+    def _guarded_socketpair(*a, **k):
+        _socketpair_depth[0] += 1
+        try:
+            return _orig_socketpair(*a, **k)
+        finally:
+            _socketpair_depth[0] -= 1
+
+    _socket.socketpair = _guarded_socketpair
 
     # socket.create_connection / getaddrinfo тоже режем (обход через высокоуровневые API)
     def _no_create_connection(*a, **k):
