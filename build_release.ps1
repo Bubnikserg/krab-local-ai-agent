@@ -5,12 +5,16 @@
 # Usage (from the program folder):
 #   powershell -ExecutionPolicy Bypass -File build_release.ps1                 # code-only update
 #   powershell -ExecutionPolicy Bypass -File build_release.ps1 -ToolsUpdated   # python/Tesseract changed
+#   powershell -ExecutionPolicy Bypass -File build_release.ps1 -Notes "Что нового"
 #
 # Produces in the program folder (attach these three files to the GitHub Release):
 #   KRAB-update.zip                - code only (light auto-update)
 #   KRAB-<version>-windows-x64.zip - full archive (code + python + Tesseract)
 #   update.json                    - release manifest for the updater
-param([switch]$ToolsUpdated)
+param(
+    [switch]$ToolsUpdated,
+    [string]$Notes = ""
+)
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -82,14 +86,29 @@ Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $fullZip -Force
 Write-Host ("  " + $fullZip)
 
 # --- манифест для ассетов релиза ---
+# Поле notes ("что нового") пишется руками — сохраняем его из текущего update.json,
+# чтобы сборка не затирала ручной текст. Переопределить можно ключом -Notes.
+$manifestPath = Join-Path $root "update.json"
+# ВАЖНО: имя $manifestNotes (не $notes) — в PowerShell имена переменных нечувствительны
+# к регистру, и $notes затирал бы переданный параметр -Notes.
+$manifestNotes = ""
+if (Test-Path -LiteralPath $manifestPath) {
+    try {
+        $oldManifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+        if ($null -ne $oldManifest -and $oldManifest.PSObject.Properties.Name -contains "notes" -and $null -ne $oldManifest.notes) {
+            $manifestNotes = [string]$oldManifest.notes
+        }
+    } catch { $manifestNotes = "" }
+}
+if ($Notes) { $manifestNotes = $Notes }
 $manifest = @{
     version       = $ver
     tools_updated = [bool]$ToolsUpdated
-    notes         = ""
+    notes         = $manifestNotes
 }
-$manifestPath = Join-Path $root "update.json"
 $manifest | ConvertTo-Json | Set-Content -LiteralPath $manifestPath -Encoding UTF8
 Write-Host ("  " + $manifestPath)
+if ($manifestNotes) { Write-Host ("  notes: " + $manifestNotes) }
 
 Remove-Item $stage -Recurse -Force
 Write-Host "Done. Attach these three files to the GitHub Release."

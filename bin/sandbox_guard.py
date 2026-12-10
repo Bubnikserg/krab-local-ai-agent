@@ -2,22 +2,26 @@
 """
 Сторож-прелюдия песочницы КРАБа.
 
-Подключается В ДОЧЕРНИЙ ПРОЦЕСС перед пользовательским кодом (run_python_snippet)
-через флаг -m krab_sandbox_guard. Перехватывает опасные операции и разрешает их
-только внутри рабочей папки:
+Подключается В ДОЧЕРНИЙ ПРОЦЕСС перед пользовательским кодом (run_python_snippet):
+    python sandbox_guard.py -c "<код>"
+Перехватывает опасные операции и разрешает их только внутри рабочей папки:
 
-  * open(), io.open(), os.open()              — пути только внутри рабочей папки
-  * os.rename/replace/remove/mkdir/...        — то же
-  * shutil.rmtree/copy*/move                  — то же
-  * pathlib.Path.open/iterdir/... (создание)  — то же
-  * subprocess.*, os.system, os.popen         — запрещены полностью
-  * socket (сеть)                             — запрещена полностью
-  * ctypes/pydll                              — запрещены (обход перехватчиков)
+  * open(), io.open(), os.open()            — пути только внутри рабочей папки
+  * os.rename/replace/remove/mkdir/...      — то же
+  * shutil.rmtree/copy*/move                — то же
+  * subprocess.*, os.system, os.popen       — запрещены полностью
+  * os.startfile, os.exec*, os.spawn*        — запрещены (запуск программ)
+  * socket (сеть)                           — запрещена полностью
+  * ctypes/pydll                            — запрещены (обход перехватчиков)
+  * winreg (реестр Windows)                 — запрещён
+  * импорт модулей программы (app, tools)   — запрещён (иначе агент обошёл бы
+                                              режимы прав и мог бы увидеть секреты)
+  * tempfile                                — пишет только в рабочую папку
   * Сетевые библиотеки (requests, httpx, urllib, urllib3, socketserver...)
     сохраняют обычную работу, но их транспорт — socket — заблокирован сторожем.
 
-Перехват НЕ путь к абсолютной безопасности (ctypes и reflection обходимы лишь
-частично — ctypes блокируется), он закрывает случайный вред и обычные каналы.
+Перехват НЕ путь к абсолютной безопасности (reflection и низкоуровневые WinAPI
+частично обходимы), он закрывает случайный вред и обычные каналы.
 Полная изоляция — Job Object / контейнер (см. варианты песочницы).
 
 Рабочая папка передаётся переменной окружения KRAB_SANDBOX_DIR.
@@ -68,13 +72,44 @@ else:
                 "Песочница КРАБа: %s запрещён — путь вне рабочей папки (%s). "
                 "Доступны только файлы внутри рабочей папки проекта." % (what, s[:120]))
 
+    # ---------------- импорт модулей программы: запрещён ----------------
+    # Иначе код агента мог бы сделать `import tools` и вызвать инструменты напрямую,
+    # обойдя проверки прав на сервере (режим «Только чтение», «Доступ в интернет»),
+    # а также увидеть модули с секретами в памяти.
+    _BLOCKED_MODULES = ("app", "tools", "sandbox_guard")
+
+    class _ProgramImportBlocker:
+        """Запрещает импорт модулей самой программы."""
+
+        def find_spec(self, fullname, path=None, target=None):
+            root = fullname.split(".")[0]
+            if root in _BLOCKED_MODULES:
+                raise ImportError(
+                    "Песочница КРАБа: импорт модулей программы (%s) запрещён." % root)
+            return None
+
+        def find_module(self, fullname, path=None):  # старый API (на всякий случай)
+            self.find_spec(fullname, path)
+            return None
+
+    _sys.meta_path.insert(0, _ProgramImportBlocker())
+
+    # каталог bin из sys.path убираем: там лежат app.py/tools.py программы
+    try:
+        _here = os.path.dirname(os.path.abspath(__file__))
+        _sys.path[:] = [p for p in _sys.path if os.path.abspath(p or ".") != _here]
+    except Exception:
+        pass
+
     # ---------------- open / io.open ----------------
     import builtins as _builtins
     _orig_open = _builtins.open
 
     def _guarded_open(file, mode="r", *args, **kwargs):
         # режимы с "+" и "w"/"a"/"x" — запись; "r"/"rb" — чтение. Проверяем оба направления.
-        _check(file, "открытие файла")
+        _m = mode if isinstance(mode, str) else ""
+        _writing = any(c in _m for c in "wax+")
+        _check(file, "открытие файла (запись)" if _writing else "открытие файла")
         return _orig_open(file, mode, *args, **kwargs)
 
     _builtins.open = _guarded_open
@@ -107,9 +142,9 @@ else:
         "symlink": ("создание симлинка", 1, None),  # цель может быть вне, путь — внутри
         "readlink": ("чтение симлинка", 0, None),
         "getsize": ("чтение размера", 0, None),
-        "getmtime": ("чтение времени", 0, None),
-        "getctime": ("чтение времени", 0, None),
-        "getatime": ("чтение времени", 0, None),
+        "getmtime": ("чтение времени файла", 0, None),
+        "getctime": ("чтение времени файла", 0, None),
+        "getatime": ("чтение времени файла", 0, None),
     }
     for _name, (_what, _idx, _idx2) in _OS_GUARDED.items():
         if not hasattr(_osmod, _name):
@@ -126,6 +161,16 @@ else:
             return _guarded
         setattr(_osmod, _name, _make())
 
+    # os.open — низкоуровневый доступ к файлу (обход обычного open)
+    _orig_os_open = getattr(_osmod, "open", None)
+    if _orig_os_open:
+        def _guarded_os_open(path, flags, *args, **kwargs):
+            write = bool(flags & (_osmod.O_WRONLY | _osmod.O_RDWR | _osmod.O_APPEND |
+                                 _osmod.O_CREAT | _osmod.O_TRUNC))
+            _check(path, "открытие файла" + (" (запись)" if write else ""))
+            return _orig_os_open(path, flags, *args, **kwargs)
+        _osmod.open = _guarded_os_open
+
     _orig_os_system = getattr(_osmod, "system", None)
     if _orig_os_system:
         def _no_system(*a, **k):
@@ -141,6 +186,25 @@ else:
                 "Песочница КРАБа: запуск команд оболочки (os.popen) запрещён. "
                 "Для работы с файлами используйте инструменты агента.")
         _osmod.popen = _no_popen
+
+    # ---------------- запуск программ: os.startfile / exec* / spawn* ----------------
+    # Это прямой обход запрета на subprocess: без перехвата агент запускал cmd.exe.
+    _exec_msg = ("Песочница КРАБа: запуск внешних программ запрещён. "
+                 "Для работы с файлами и данными используйте Python и инструменты агента.")
+    for _name in ("execv", "execve", "execvp", "execvpe", "execl", "execlp", "execle",
+                  "spawnv", "spawnve", "spawnvp", "spawnvpe", "spawnl", "spawnle",
+                  "spawnlp", "spawnlpe"):
+        if hasattr(_osmod, _name):
+            def _no_exec(*a, **k):
+                raise _SandboxViolation(_exec_msg)
+            setattr(_osmod, _name, _no_exec)
+
+    if hasattr(_osmod, "startfile"):
+        def _no_startfile(*a, **k):
+            raise _SandboxViolation(
+                "Песочница КРАБа: запуск программ (os.startfile) запрещён. "
+                "Для работы с файлами используйте инструменты агента.")
+        _osmod.startfile = _no_startfile
 
     # ---------------- shutil ----------------
     import shutil as _shutil
@@ -242,6 +306,64 @@ else:
         setattr(_ctypes, _attr, _BlockedDllFactory(_attr))
     del _attr
 
+    # ---------------- реестр Windows: запрещён ----------------
+    # Агенту реестр не нужен; доступ к нему позволяет обходить ограничения и читать систему.
+    # ЧТЕНИЕ реестра разрешено (matplotlib/platform читают версию Windows),
+    # ЗАПИСЬ запрещена (чтобы агент не менял настройки системы).
+    _WINREG_WRITE = {
+        "SetValue", "SetValueEx", "CreateKey", "CreateKeyEx", "DeleteKey", "DeleteKeyEx",
+        "DeleteValue", "DeleteTree", "ReplaceKey", "SaveKey", "RestoreKey", "LoadKey",
+        "UnloadKey", "SetKeySecurity", "SetValueSecurity",
+    }
+
+    try:
+        import winreg as _winreg_real
+    except Exception:
+        _winreg_real = None
+
+    class _WinregShim:
+        _msg = ("Песочница КРАБа: изменение реестра Windows запрещено "
+                "(чтение параметров системы разрешено).")
+
+        def __init__(self, real):
+            self._real = real
+
+        def __getattr__(self, name):
+            if name.startswith("_"):
+                raise AttributeError(name)
+            if name in _WINREG_WRITE:
+                def _blocked(*a, **k):
+                    raise _SandboxViolation(_WinregShim._msg)
+                return _blocked
+            if self._real is None:
+                raise AttributeError(name)
+            return getattr(self._real, name)
+
+    _sys.modules["winreg"] = _WinregShim(_winreg_real)
+
+    # ---------------- tempfile: только рабочая папка ----------------
+    # По умолчанию tempfile пишет в %TEMP% — вне рабочей папки.
+    try:
+        import tempfile as _tempfile
+        _tmpdir = os.path.join(_ROOT, ".tmp")
+        os.makedirs(_tmpdir, exist_ok=True)
+        _tempfile.tempdir = _tmpdir
+    except Exception:
+        pass
+
+    # ---------------- sqlite3: файлы БД открываются мимо open() ----------------
+    try:
+        import sqlite3 as _sqlite3
+        _orig_connect = _sqlite3.connect
+
+        def _guarded_connect(database, *a, **k):
+            if isinstance(database, (str, bytes, os.PathLike)):
+                _check(database, "открытие файла (запись)")
+            return _orig_connect(database, *a, **k)
+        _sqlite3.connect = _guarded_connect
+    except Exception:
+        pass
+
     # ---------------- socket: блокируем сеть ----------------
     import socket as _socket
     _orig_socket_init = _socket.socket.__init__
@@ -249,7 +371,7 @@ else:
     _socketpair_depth = [0]        # глубина вложенности вызова socketpair()
 
     def _guarded_socket_init(self, *args, **kwargs):
-        # socketpair() — ЛОКАЛЬНЫЙ IPC (asyncio用它 для своей «трубы» между потоками),
+        # socketpair() — ЛОКАЛЬНЫЙ IPC (asyncio использует его для своей «трубы» между потоками),
         # сеть он не открывает. Поэтому внутри socketpair создание сокета разрешаем.
         if _socketpair_depth[0] > 0:
             return _orig_socket_init(self, *args, **kwargs)

@@ -30,3 +30,5 @@ _sandbox_ws/
 _sandbox_*.py
 _sandbox_*.json
 .trash/
+.tmp/
+*.lnk
