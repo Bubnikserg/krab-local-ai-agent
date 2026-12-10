@@ -1259,6 +1259,26 @@ def _git_run(args, cwd, timeout=25):
     return proc.returncode, ((proc.stdout or "") + (proc.stderr or "")).strip()
 
 
+def _git_error_hint(out):
+    """Человекочитаемое объяснение частых ошибок git (не показывать сырой вывод)."""
+    t = (out or "").lower()
+    if "permission to" in t or "denied to" in t or ("403" in t and "denied" in t):
+        return ("GitHub не дал права на запись: логин/токен опознаны, но прав изменять репозиторий нет. "
+                "Проверьте токен: GitHub -> Settings -> Developer settings -> Personal access tokens -> "
+                "Fine-grained tokens -> выберите этот репозиторий и дайте права "
+                "Contents: Read and write (для classic-токена нужен scope \"repo\"). "
+                "Если репозиторий в организации - нажмите \"Authorize\" (SSO).")
+    if "401" in t or "authentication failed" in t or "invalid username or token" in t:
+        return ("GitHub не принял логин/токен. Пароль от аккаунта для git не работает с 2021 года - "
+                "нужен Personal Access Token (шестерёнка -> \"Логин/токен Git\").")
+    if "non-fast-forward" in t or "fetch first" in t:
+        return ("Ветка на сервере разошлась с локальной: сначала подтяните изменения (git_pull), "
+                "затем отправляйте заново.")
+    if "could not resolve host" in t or "failed to connect" in t or "timed out" in t:
+        return ("Нет связи с сервером git: проверьте интернет, прокси и настройки (шестерёнка -> \"Прокси\").")
+    return ""
+
+
 def _default_folder(url):
     name = re.sub(r"[\\/]+", "/", (url or "").rstrip("/"))
     name = name.rsplit("/", 1)[-1]
@@ -1423,7 +1443,8 @@ def git_pull(_project=None):
         conf = _conflict_report(repo)
         if conf:
             return _j({"ok": False, "conflict": True, "report": _clip(conf)})
-        raise ToolError("git pull: %s" % out[:800])
+        hint = _git_error_hint(out)
+        raise ToolError("git pull: %s%s" % (out[:800], ("\n\n" + hint) if hint else ""))
     return _j({"ok": True, "output": out[:3000] or "(уже актуально)"})
 
 
@@ -1438,7 +1459,8 @@ def git_push(branch="", _project=None):
         raise ToolError("Недопустимое имя ветки: %r" % branch)
     code, out = _git_run(_git_auth_args() + ["push", "-u", "origin", branch], repo, timeout=120)
     if code != 0:
-        raise ToolError("git push: %s" % out[:800])
+        hint = _git_error_hint(out)
+        raise ToolError("git push: %s%s" % (out[:800], ("\n\n" + hint) if hint else ""))
     return _j({"ok": True, "branch": branch, "output": out[-2000:]})
 
 
