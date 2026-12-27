@@ -2028,6 +2028,187 @@ S_BSL_CHECK = {
     },
 }
 
+# ---------------------------------------------------------------------------
+# СТЕНД (тестирование сервера и БД проекта). Работает НА СЕРВЕРЕ, вне песочницы.
+# Включается галочкой проекта «Стенд: сервер и БД» (project.json -> stand_enabled).
+# Параметры _stand_cfg и _ws_root приходят ТОЛЬКО от сервера (имена с подчёркивания —
+# execute_tool не принимает их от модели). Адреса и пароли задаёт пользователь.
+# ---------------------------------------------------------------------------
+
+def _stand_wrap(fn, kwargs, err_name):
+    try:
+        import stand
+        return fn(**kwargs)
+    except Exception as e:
+        msg = str(e)
+        if getattr(e, "__class__", None) and e.__class__.__name__ == "StandError":
+            msg = str(e)
+        return _j({"error": "%s: %s" % (err_name, msg[:1500])})
+
+
+def stand_app_request(method="GET", path="", params=None, body="", json_body=None, headers=None,
+                      follow_redirects=True, login=True, save_to_file="", max_chars=15000,
+                      _project=None, _stand_cfg=None, _ws_root=None):
+    return _stand_wrap(__import__("stand").app_request, dict(
+        method=method, path=path, params=params, body=body, json_body=json_body, headers=headers,
+        follow_redirects=follow_redirects, login=login, save_to_file=save_to_file,
+        max_chars=max_chars, _project=_project, _cfg=_stand_cfg or {}, _ws_root=_ws_root), "app_request")
+
+
+def stand_db_query(sql="", params=None, limit=100, write=False,
+                   _project=None, _stand_cfg=None, _ws_root=None):
+    return _stand_wrap(__import__("stand").db_query, dict(
+        sql=sql, params=params, limit=limit, write=write,
+        _project=_project, _cfg=_stand_cfg or {}, _ws_root=_ws_root), "db_query")
+
+
+def stand_db_schema(pattern="", table="", _project=None, _stand_cfg=None, _ws_root=None):
+    return _stand_wrap(__import__("stand").db_schema, dict(
+        pattern=pattern, table=table, _project=_project, _cfg=_stand_cfg or {}, _ws_root=_ws_root), "db_schema")
+
+
+def stand_app_server_log(lines=120, file="", _project=None, _stand_cfg=None, _ws_root=None):
+    return _stand_wrap(__import__("stand").app_server_log, dict(
+        lines=lines, file=file, _project=_project, _cfg=_stand_cfg or {}), "app_server_log")
+
+
+def stand_app_browser(steps=None, auto_login=False, max_text_chars=5000,
+                      _project=None, _stand_cfg=None, _ws_root=None):
+    return _stand_wrap(__import__("stand").app_browser, dict(
+        steps=steps, auto_login=auto_login, max_text_chars=max_text_chars,
+        _project=_project, _cfg=_stand_cfg or {}, _ws_root=_ws_root), "app_browser")
+
+
+S_STAND_HTTP = {
+    "type": "function",
+    "function": {
+        "name": "app_request",
+        "description": ("HTTP-запрос к ТЕСТОВОМУ серверу проекта (адрес задан в настройках стенда пользователем). "
+                        "Доступен без галочки «Доступ в интернет». Держит сессию (куки/токен) между вызовами: "
+                        "при login=true входит автоматически по настройкам стенда. Меняет данные сервера при POST/PUT/PATCH/DELETE — "
+                        "эти методы доступны только в режиме «Полная автономность». path — путь относительно сервера, например \"/api/orders\"."),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "method": {"type": "string", "description": "GET (по умолчанию), POST, PUT, PATCH, DELETE, HEAD, OPTIONS"},
+                "path": {"type": "string", "description": "Путь API относительно адреса сервера проекта, например /api/orders или / (по умолчанию /)"},
+                "params": {"type": "object", "description": "Query-параметры (?key=value), опционально"},
+                "body": {"type": "string", "description": "Тело запроса строкой (для form-urlencoded и т.п.)"},
+                "json_body": {"description": "Тело запроса в формате JSON (объект) — Content-Type: application/json выставится сам"},
+                "headers": {"type": "object", "description": "Дополнительные HTTP-заголовки (Authorization/Cookie задать нельзя — их ставит сервер из настроек)"},
+                "follow_redirects": {"type": "boolean", "description": "Следовать ли 3xx на том же сервере (по умолчанию true)"},
+                "login": {"type": "boolean", "description": "Выполнять ли автоматический вход на сервер перед запросом (по умолчанию true)"},
+                "save_to_file": {"type": "string", "description": "Относительный путь в папке проекта, куда сохранить файл ответа (для PDF/Excel/CSV с сервера)"},
+                "max_chars": {"type": "integer", "description": "Лимит символов ответа (по умолчанию 15000)"},
+            },
+        },
+    },
+}
+
+S_STAND_DB_QUERY = {
+    "type": "function",
+    "function": {
+        "name": "db_query",
+        "description": ("Выполняет SQL на БАЗЕ ДАННЫХ тестового стенда проекта (тип СУБД, адрес, имя БД и логин заданы в настройках проекта). "
+                        "По умолчанию разрешены ТОЛЬКО запросы чтения: одиночный SELECT/WITH/EXPLAIN (write=false). "
+                        "Плейсхолдеры параметров — вопросительные знаки '?'. Возвращает columns, rows (до limit, по умолчанию 100), row_count, truncated."),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "sql": {"type": "string", "description": "SQL-запрос (один оператор; плейсхолдеры ?)"},
+                "params": {"type": "array", "items": {}, "description": "Значения параметров для '?' в порядке следования"},
+                "limit": {"type": "integer", "description": "Максимум строк в ответе (1–500, по умолчанию 100)"},
+                "write": {"type": "boolean", "description": "true — разрешить изменяющий запрос (INSERT/UPDATE/DELETE) — только в режиме «Полная автономность»"},
+            },
+            "required": ["sql"],
+        },
+    },
+}
+
+S_STAND_DB_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "db_schema",
+        "description": ("Возвращает реальную схему БД проекта: таблицы и их колонки с типами. "
+                        "ОБЯЗАТЕЛЬНО вызывайте перед написанием SQL, чтобы не выдумывать имена таблиц и колонок. "
+                        "pattern — подстрока имени таблицы для фильтра; table — точное имя таблицы для её колонок."),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string", "description": "Фильтр имён таблиц по подстроке (регистронезависимо)"},
+                "table": {"type": "string", "description": "Точное имя таблицы (можно со схемой: public.orders)"},
+            },
+        },
+    },
+}
+
+S_STAND_SERVER_LOG = {
+    "type": "function",
+    "function": {
+        "name": "app_server_log",
+        "description": ("Читает последние строки ЛОГА сервера проекта (папка логов указана в настройках стенда). "
+                        "Главный инструмент при HTTP 500 / ошибках API: в ответе API часто пусто, а traceback и причина — в логе. "
+                        "Пароли и токены в выдаче маскируются."),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "lines": {"type": "integer", "description": "Сколько последних строк прочитать (1–500, по умолчанию 120)"},
+                "file": {"type": "string", "description": "Имя файла в папке логов (например server.log). Пусто — самый свежий файл .log/.txt"},
+            },
+        },
+    },
+}
+
+S_STAND_BROWSER = {
+    "type": "function",
+    "function": {
+        "name": "app_browser",
+        "description": ("Открывает веб-страницу тестового сервера проекта в настоящем браузере (Edge/Chrome headless) «как пользователь»: "
+                        "JS выполняется, можно кликать кнопки, вводить текст, проверять текст на странице и сохранять скриншоты. "
+                        "Куки и localStorage сохраняются между вызовами в рамках проекта (сессия логина держится). "
+                        "Шаги выполняются по порядку. Пароль для поля ввода передавайте строкой \"$app_password\" (подставится из настроек, не попадёт в историю). "
+                        "Ответ включает видимые кнопки/поля (visible_elements), JS-ошибки (js_exceptions, console_errors)."),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "auto_login": {"type": "boolean", "description": "Выполнить вход на сервер через форму автоматически перед шагами (логин/пароль из настроек стенда)"},
+                "steps": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "action": {"type": "string", "description": "Действие: open, click, fill, press, wait, text, screenshot, check, login"},
+                            "path": {"type": "string", "description": "Для open: путь на сервере проекта, например / или /settings"},
+                            "url": {"type": "string", "description": "Альтернатива path для open (только адрес сервера проекта)"},
+                            "selector": {"type": "string", "description": "CSS-селектор элемента (для click/fill/press/wait/text)"},
+                            "text": {"type": "string", "description": "Текст кнопки/ссылки для click (если нет selector)"},
+                            "placeholder": {"type": "string", "description": "Для fill: подпись/placeholder поля, если нет selector"},
+                            "label": {"type": "string", "description": "Для fill: текст label поля, если нет selector/placeholder"},
+                            "value": {"type": "string", "description": "Для fill: вводимое значение ($app_password — пароль из настроек)"},
+                            "key": {"type": "string", "description": "Для press: клавиша (Enter, Tab, Escape)"},
+                            "ms": {"type": "integer", "description": "Для wait: миллисекунды паузы (по умолчанию 800)"},
+                            "timeout_ms": {"type": "integer", "description": "Для wait с selector: сколько максимум ждать появления"},
+                            "name": {"type": "string", "description": "Для screenshot: имя файла (сохранится в screenshots/<name>.png папки проекта)"},
+                            "contains": {"type": "string", "description": "Для check: текст, который ДОЛЖЕН присутствовать на странице"},
+                            "not_contains": {"type": "string", "description": "Для check: текст, которого НЕ должно быть на странице"},
+                            "wait_ms": {"type": "integer", "description": "Пауза после click/press, мс (по умолчанию 500)"},
+                        },
+                    },
+                    "description": "Список шагов (до 40 за вызов). Пример: [{\"action\":\"open\",\"path\":\"/\"},{\"action\":\"text\"}]",
+                },
+                "max_text_chars": {"type": "integer", "description": "Лимит символов текста на шаг text (по умолчанию 5000)"},
+            },
+            "required": ["steps"],
+        },
+    },
+}
+
+STAND_TOOL_NAMES = {"app_request", "db_query", "db_schema", "app_server_log", "app_browser"}
+# схемы, видимые модели в режиме стенда (чтение и запись объединены в одну схему:
+# право на конкретное изменение проверяет сервер в execute_tool по фактическим аргументам)
+STAND_TOOL_SCHEMAS = [S_STAND_HTTP, S_STAND_DB_QUERY, S_STAND_DB_SCHEMA, S_STAND_SERVER_LOG, S_STAND_BROWSER]
+
+
 # Реестр: имя → функция
 TOOL_REGISTRY = {
     "list_workspace_files": list_workspace_files,
@@ -2058,6 +2239,11 @@ TOOL_REGISTRY = {
     "git_push": git_push,
     "git_merge": git_merge,
     "bsl_check": bsl_check,
+    "app_request": stand_app_request,
+    "db_query": stand_db_query,
+    "db_schema": stand_db_schema,
+    "app_server_log": stand_app_server_log,
+    "app_browser": stand_app_browser,
 }
 
 READONLY_TOOL_SCHEMAS = [
@@ -2079,8 +2265,13 @@ BSL_TOOL_NAMES = {"bsl_check"}
 AUTONOMY_TOOL_NAMES = {s["function"]["name"] for s in AUTONOMY_TOOL_SCHEMAS}
 
 
-def get_tools(full_autonomy=False, web_access=False, onec=False):
-    """Схемы инструментов для текущего режима доступа."""
+def get_tools(full_autonomy=False, web_access=False, onec=False, stand=False):
+    """Схемы инструментов для текущего режима доступа.
+
+    Инструменты стенда включаются галочкой проекта stand (полностью управляются проектом,
+    не зависят от «Доступа в интернет»). Доступ к изменениям на сервере/в БД всё равно
+    проверяется сервером в execute_tool по фактическим аргументам и режиму автономности.
+    """
     schemas = list(READONLY_TOOL_SCHEMAS)
     if full_autonomy:
         schemas += AUTONOMY_TOOL_SCHEMAS
@@ -2088,4 +2279,6 @@ def get_tools(full_autonomy=False, web_access=False, onec=False):
         schemas += WEB_TOOL_SCHEMAS
     if onec:
         schemas.append(S_BSL_CHECK)
+    if stand:
+        schemas += STAND_TOOL_SCHEMAS
     return schemas

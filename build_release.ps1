@@ -40,6 +40,7 @@ $binFiles = @(
     "app.py",
     "index.html",
     "tools.py",
+    "stand.py",
     "sandbox_guard.py",
     "run.bat",
     "run_hidden.vbs",
@@ -73,12 +74,24 @@ foreach ($f in $binFiles) {
 }
 if ($missing.Count -gt 0) { throw ("Отсутствуют файлы релиза: " + ($missing -join ", ")) }
 
-# --- лёгкий zip обновления (только код) ---
+# Лёгкий zip обновления — только код, БЕЗ драйверов БД (оставляем его маленьким).
+# Пользователи лёгкого обновления получат драйверы кнопкой «Установить драйвер» (или лениво при первом обращении к БД).
 $lightZip = Join-Path $root "KRAB-update.zip"
 Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $lightZip -Force
 Write-Host ("  " + $lightZip)
 
-# --- полный архив: staging + переносимые python и Tesseract ---
+# --- полный архив: staging + драйверы БД (если скачаны) + переносимые python и Tesseract ---
+# Комплект bin\python при этом не меняется. __pycache__ в архив не идёт.
+$driversSrc = Join-Path $root "bin\db_drivers"
+$driversStage = Join-Path $stage "bin\db_drivers"
+if (Test-Path -LiteralPath $driversSrc -PathType Container) {
+    Copy-Item -LiteralPath $driversSrc -Destination (Join-Path $stage "bin") -Recurse
+    Get-ChildItem -LiteralPath $driversStage -Recurse -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+    Write-Host "  db_drivers included in full archive"
+} else {
+    Write-Host "  WARNING: bin\db_drivers not found — full archive will be built WITHOUT bundled DB drivers"
+}
 Copy-Item -LiteralPath (Join-Path $root "bin\python") (Join-Path $stage "bin\python") -Recurse
 Copy-Item -LiteralPath (Join-Path $root "bin\Tesseract-OCR") (Join-Path $stage "bin\Tesseract-OCR") -Recurse
 $fullZip = Join-Path $root ("KRAB-" + $ver + "-windows-x64.zip")

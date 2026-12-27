@@ -12,6 +12,7 @@ docs/RELEASING.md
 # Большие компоненты: только в архиве релиза, не в репозитории
 bin/python/
 bin/Tesseract-OCR/
+bin/db_drivers/
 docs/KRAB.png
 
 # Служебное
@@ -32,3 +33,4 @@ _sandbox_*.json
 .trash/
 .tmp/
 *.lnk
+screenshots/

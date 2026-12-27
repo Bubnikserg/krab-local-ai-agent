@@ -73,19 +73,54 @@ else:
                 "Доступны только файлы внутри рабочей папки проекта." % (what, s[:120]))
 
     # ---------------- импорт модулей программы: запрещён ----------------
-    # Иначе код агента мог бы сделать `import tools` и вызвать инструменты напрямую,
+    # Иначе код агента мог бы сделать `import tools` / `import stand` и вызвать инструменты напрямую,
     # обойдя проверки прав на сервере (режим «Только чтение», «Доступ в интернет»),
     # а также увидеть модули с секретами в памяти.
-    _BLOCKED_MODULES = ("app", "tools", "sandbox_guard")
+    _BLOCKED_MODULES = ("app", "tools", "stand", "sandbox_guard")
+
+    try:
+        _BIN_DIR = os.path.dirname(os.path.abspath(__file__)).lower()
+    except Exception:
+        _BIN_DIR = ""
+
+    def _is_program_file(origin):
+        try:
+            if not origin or not str(origin).lower().endswith(".py"):
+                return False
+            rp = os.path.realpath(str(origin)).lower()
+            return bool(_BIN_DIR and (rp.startswith(_BIN_DIR + os.sep))) and \
+                   os.path.basename(rp) in ("app.py", "tools.py", "stand.py", "sandbox_guard.py")
+        except Exception:
+            return False
 
     class _ProgramImportBlocker:
-        """Запрещает импорт модулей самой программы."""
+        """Запрещает импорт модулей самой программы (в т.ч. через spec_from_file_location)."""
 
         def find_spec(self, fullname, path=None, target=None):
             root = fullname.split(".")[0]
             if root in _BLOCKED_MODULES:
                 raise ImportError(
                     "Песочница КРАБа: импорт модулей программы (%s) запрещён." % root)
+            # обход через importlib.util.spec_from_file_location под другим именем:
+            # если spec ведёт на app.py/tools.py/stand.py — отклоняем
+            try:
+                for finder in _sys.meta_path:
+                    if finder is self or not hasattr(finder, "find_spec"):
+                        continue
+                    try:
+                        spec = finder.find_spec(fullname, path, target)
+                    except Exception:
+                        spec = None
+                    if spec is not None:
+                        if _is_program_file(getattr(spec, "origin", None)):
+                            raise ImportError(
+                                "Песочница КРАБа: загрузка модуля программы (%s) под другим именем запрещена."
+                                % os.path.basename(str(spec.origin)))
+                        break
+            except ImportError:
+                raise
+            except Exception:
+                pass
             return None
 
         def find_module(self, fullname, path=None):  # старый API (на всякий случай)
@@ -93,6 +128,34 @@ else:
             return None
 
     _sys.meta_path.insert(0, _ProgramImportBlocker())
+
+    # Прямая загрузка файла мимо meta_path: importlib.util.spec_from_file_location(name, path)
+    # сразу создаёт SourceFileLoader и зовёт его exec_module. Перехватываем здесь по origin.
+    try:
+        import importlib.machinery as _machinery
+        for _loader_cls in (_machinery.SourceFileLoader, _machinery.SourcelessFileLoader):
+            if getattr(_loader_cls, "_krab_guarded", False):
+                continue
+            _orig_exec = _loader_cls.exec_module
+
+            def _make_loader_exec(_orig_exec=_orig_exec):
+                def _guarded_exec_module(self, module):
+                    origin = getattr(self, "name", "")
+                    try:
+                        origin_path = getattr(self, "path", "") or origin
+                    except Exception:
+                        origin_path = origin
+                    if _is_program_file(origin_path):
+                        raise ImportError(
+                            "Песочница КРАБа: загрузка файла модуля программы (%s) запрещена."
+                            % os.path.basename(str(origin_path)))
+                    return _orig_exec(self, module)
+                return _guarded_exec_module
+
+            _loader_cls.exec_module = _make_loader_exec()
+            _loader_cls._krab_guarded = True
+    except Exception:
+        pass
 
     # каталог bin из sys.path убираем: там лежат app.py/tools.py программы
     try:

@@ -1210,11 +1210,13 @@ def history_file(name):
     return os.path.join(project_dir(name), "chat_history.json")
 
 
-def _system_prompt(base_ws, project, onec=False, rules_text=""):
+def _system_prompt(base_ws, project, onec=False, rules_text="", stand=False):
     """Собирает системный промпт: общие правила + описание рабочей папки/проекта."""
     extra_sections = ""
     if onec:
         extra_sections += ONEC_RULES_SECTION
+    if stand and project:
+        extra_sections += _stand_prompt_section(project)
     if rules_text:
         extra_sections += ("- Правила проекта (файл Правила.md — живой свод требований проекта; ты можешь "
                            "пополнять его сами, см. правила в нём):\n---\n%s\n---\n") % rules_text
@@ -1294,6 +1296,54 @@ def _read_rules_md(project, max_chars=8000):
         return ""
 
 
+# Блок инструментов стенда (сервер и БД проекта). Формируется по настройкам проекта без секретов.
+STAND_RULES_SECTION = """
+- Тестовый стенд проекта («Стенд: сервер и БД»): доступны серверные инструменты проверки работающей системы:
+  app_request (HTTP-запросы к серверу), app_browser (страница в настоящем браузере — JS, клики, формы, скриншоты),
+  db_query и db_schema (база данных проекта) и app_server_log (логи сервера).
+  Это НЕ интернет: они работают с адресом и БД, которые пользователь указал в настройках проекта, поэтому галочка
+  «Доступ в интернет» им не нужна. Другие адреса в интернете они не открывают.
+"""
+
+
+def _stand_prompt_section(project):
+    """Подробные правила работы со стендом под конкретные настройки проекта (без паролей)."""
+    try:
+        st = _load_project_settings(project)
+        if not st.get("stand_enabled"):
+            return ""
+        a, d = _stand_configs(st)
+        lines = [STAND_RULES_SECTION]
+        if a.get("url"):
+            lines.append("- Тестовый сервер: %s (тип входа: %s%s). В app_request передавайте только path "
+                         "(например \"/api/...\"); login=true входит автоматически по сохранённым учётным данным.\n"
+                         % (a["url"], a.get("auth_type"), (", логин задан" if a.get("user") else "")))
+        else:
+            lines.append("- Адрес тестового сервера ещё НЕ задан пользователем — app_request/app_browser вернут ошибку "
+                         "настройки. Сообщите пользователю, что адрес задаётся в шестерёнке проекта → «Стенд: сервер и БД».\n")
+        lines.append("- База данных стенда: %s%s. Сначала вызывайте db_schema (не выдумывайте имена таблиц и колонок), "
+                     "затем db_query. По умолчанию разрешены только чтения (SELECT); изменяющий SQL требует write=true "
+                     "и режима «Полная автономность».\n" % (
+                         d.get("type"), (", база: " + d["database"] if d.get("database") else "")))
+        if a.get("logs_dir"):
+            lines.append("- Логи сервера доступны через app_server_log (папка настроена).\n")
+        else:
+            lines.append("- Путь к папке логов не задан — app_server_log недоступен, при ошибках API опирайтесь на "
+                         "текст ответа app_request / js_exceptions в app_browser.\n")
+        lines.append(
+            "- Цикл проверки исправлений: пользователь сам обновляет сервер (git → скрипт обновления от администратора). "
+            "ПОСЛЕ того как пользователь напишет, что обновление выполнено, проверьте результат на стенде сами: "
+            "вызовите app_request или app_browser по сценарию, при ошибке посмотрите app_server_log и db_query, "
+            "и сообщите пользователю, что работает, что нет и куда посмотреть. Никогда не утверждайте, что исправление "
+            "проверено, если вы его не вызывали после обновления.\n"
+            "- Безопасность данных: старайтесь проверять на тестовых записях и убирать за собой (или использовать "
+            "транзакционно-безопасные проверки); разрушительные операции с БД (DROP/TRUNCATE и т.п.) запрещены.\n")
+        return "".join(lines)
+    except Exception:
+        log.exception("не удалось собрать промпт стенда для %r", project)
+        return STAND_RULES_SECTION
+
+
 # Блок для галочки «Проект 1С»: правила работы с кодом 1С
 ONEC_RULES_SECTION = """
 - Проект ведётся на платформе 1С:Предприятие — соблюдай «Стандарты разработки 1С» (ИТС):
@@ -1314,7 +1364,24 @@ ONEC_RULES_SECTION = """
 # Выполнение инструментов
 # ---------------------------------------------------------------------------
 
+STAND_TOOL_NAMES_SERVER = set(tools.STAND_TOOL_NAMES)
+
+
 def execute_tool(name, arguments_json, project="", full_autonomy=False, web_access=False):
+    _st_cfg = {}
+    _st_ws_root = ""
+    if name in STAND_TOOL_NAMES_SERVER:
+        st_settings = _load_project_settings(project) if project else {}
+        if not project or not st_settings.get("stand_enabled"):
+            log.warning("tool=%s отклонён: галочка «Стенд: сервер и БД» выключена", name)
+            return json.dumps({"error": "Инструмент %s доступен только в проекте с включённой галочкой "
+                                        "«Стенд: сервер и БД» (шестерёнка проекта). Сообщи пользователю." % name},
+                              ensure_ascii=False)
+        try:
+            _st_cfg = st_settings
+            _st_ws_root = project_dir(project) or ""
+        except Exception as e:
+            return json.dumps({"error": "Ошибка конфигурации стенда: %s" % str(e)[:300]}, ensure_ascii=False)
     if name in tools.BSL_TOOL_NAMES and not (project and _load_project_settings(project).get("onec")):
         log.warning("tool=%s отклонён: галочка «Проект 1С» выключена", name)
         return json.dumps({"error": "Инструмент %s доступен только в проектах с включённой галочкой "
@@ -1323,12 +1390,6 @@ def execute_tool(name, arguments_json, project="", full_autonomy=False, web_acce
         log.warning("tool=%s отклонён: доступ в интернет выключен", name)
         return json.dumps({"error": "Инструмент %s недоступен: пользователь не включил «Доступ в интернет». "
                                     "Сообщи ему об этом." % name}, ensure_ascii=False)
-    if name in tools.AUTONOMY_TOOL_NAMES and not full_autonomy:
-        # права проверяет сервер: модель могла назвать инструмент по памяти из прошлой истории
-        log.warning("tool=%s отклонён: режим «Только чтение»", name)
-        return json.dumps({"error": "Инструмент %s недоступен в режиме «Только чтение». "
-                                    "Сообщи пользователю, что для этого действия нужно включить "
-                                    "режим «Полная автономность»." % name}, ensure_ascii=False)
     try:
         args = json.loads(arguments_json) if (arguments_json or "").strip() else {}
         if not isinstance(args, dict):
@@ -1336,6 +1397,20 @@ def execute_tool(name, arguments_json, project="", full_autonomy=False, web_acce
     except json.JSONDecodeError as e:
         log.warning("tool=%s некорректный JSON аргументов: %s", name, e)
         return json.dumps({"error": "Некорректный JSON аргументов: %s" % e}, ensure_ascii=False)
+    need_autonomy = name in tools.AUTONOMY_TOOL_NAMES
+    if name in STAND_TOOL_NAMES_SERVER:
+        try:
+            import stand as _stand_mod
+            need_autonomy = _stand_mod.tool_requires_autonomy(name, args)
+        except Exception as e:
+            need_autonomy = True
+    if need_autonomy and not full_autonomy:
+        # права проверяет сервер: модель могла назвать инструмент по памяти из прошлой истории
+        # или вызвать инструмент стенда вне списка схем текущего режима
+        log.warning("tool=%s отклонён: режим «Только чтение»", name)
+        return json.dumps({"error": "Это действие изменяет данные (или не проходит проверку «только чтение») и недоступно "
+                                    "в режиме «Только чтение». Сообщи пользователю, что нужен режим «Полная автономность» "
+                                    "(или выполни проверку чтением)."}, ensure_ascii=False)
     func = tools.TOOL_REGISTRY.get(name)
     if func is None:
         log.warning("tool=%s неизвестный инструмент", name)
@@ -1344,6 +1419,10 @@ def execute_tool(name, arguments_json, project="", full_autonomy=False, web_acce
     kwargs = {k: v for k, v in args.items() if k in allowed and not k.startswith("_")}
     if "_project" in allowed:
         kwargs["_project"] = project or None  # контекст проекта — всегда от сервера, не от модели
+    if "_stand_cfg" in allowed:
+        kwargs["_stand_cfg"] = _st_cfg or None
+    if "_ws_root" in allowed:
+        kwargs["_ws_root"] = _st_ws_root or None
     log.info("tool=%s вызов (проект: %s), аргументы: %s", name, project or "—", json.dumps(kwargs, ensure_ascii=False)[:2000])
     try:
         result = func(**kwargs)
@@ -1555,9 +1634,11 @@ async def agent_stream(payload):
                            "tokens_in": 0, "tokens_out": 0, "tokens_total": 0})
         return
 
+    _stand_on = bool(project and _load_project_settings(project).get("stand_enabled"))
     full_history = [{"role": "system", "content": _system_prompt(tools.base_workspace_path(), project,
-                                                                onec=onec, rules_text=_read_rules_md(project))}] + history
-    tools_schemas = tools.get_tools(full_autonomy, web_access, onec)
+                                                                onec=onec, rules_text=_read_rules_md(project),
+                                                                stand=_stand_on)}] + history
+    tools_schemas = tools.get_tools(full_autonomy, web_access, onec, stand=_stand_on)
     client = build_async_client()
     new_messages = []
 
@@ -2809,11 +2890,14 @@ def _load_project_settings(name):
             "git_repo": str(data.get("git_repo", "")),
             # режим «Проект 1С»: правила 1С в промпте + инструмент bsl_check
             "onec": bool(data.get("onec", False)),
-            # параметр restrict_outside устарел и не используется: песочница включена всегда
+            "stand_enabled": bool(data.get("stand_enabled", False)),
+            "stand_app": data.get("stand_app") if isinstance(data.get("stand_app"), dict) else {},
+            "stand_db": data.get("stand_db") if isinstance(data.get("stand_db"), dict) else {},
         }
     except Exception:
         return {"model": "", "temperature": 0.4, "full_autonomy": False,
-                "web_access": False, "auto_code": True, "git_repo": "", "onec": False}
+                "web_access": False, "auto_code": True, "git_repo": "", "onec": False,
+                "stand_enabled": False, "stand_app": {}, "stand_db": {}}
 
 
 class SettingsRequest(BaseModel):
@@ -2846,6 +2930,10 @@ def save_project_settings(req: SettingsRequest):
             "auto_code": bool(req.auto_code),
             "onec": _load_project_settings(name).get("onec", False) if req.onec is None else bool(req.onec),
             "git_repo": git_repo,
+            # параметры стенда сохраняются отдельным диалогом — при обычном сохранении не затираем
+            "stand_enabled": _load_project_settings(name).get("stand_enabled", False),
+            "stand_app": _load_project_settings(name).get("stand_app", {}),
+            "stand_db": _load_project_settings(name).get("stand_db", {}),
         }
         with open(_settings_file(name), "w", encoding="utf-8") as f:
             json.dump(settings, f, ensure_ascii=False, indent=2)
@@ -2868,7 +2956,8 @@ def get_project_git(name: str = ""):
     if err:
         return err
     st = _load_project_settings(info[0])
-    return {"ok": True, "name": info[0], "git_repo": st.get("git_repo", ""), "onec": bool(st.get("onec"))}
+    return {"ok": True, "name": info[0], "git_repo": st.get("git_repo", ""),
+            "onec": bool(st.get("onec")), "stand_enabled": bool(st.get("stand_enabled"))}
 
 
 @app.post("/api/projects/git")
@@ -2915,6 +3004,169 @@ def save_project_onec(req: OneCRequest):
     except Exception as e:
         log.exception("ошибка сохранения флага 1С проекта %r", checked)
         return JSONResponse(status_code=500, content={"ok": False, "error": str(e)[:300]})
+
+
+# ---------------------------------------------------------------------------
+# Настройки стенда проекта (тестовый сервер и БД)
+# Хранение: непарольные параметры — project.json (stand_app/stand_db/stand_enabled);
+# пароли — bin/.env в шифровании DPAPI (ключи STAND_<hash>_APP_PASS / _DB_PASS).
+# В ответы API пароли НЕ возвращаются — только has_password.
+# ---------------------------------------------------------------------------
+
+def _stand_configs(st):
+    import stand
+    return stand.normalize_cfg(st.get("stand_app"), st.get("stand_db"))
+
+
+class StandSettingsRequest(BaseModel):
+    name: str
+    stand_enabled: bool | None = None
+    stand_app: dict | None = None
+    stand_db: dict | None = None
+    app_password: str | None = None      # пусто/None — не менять сохранённый
+    db_password: str | None = None
+    clear_app_password: bool = False
+    clear_db_password: bool = False
+
+
+def _validate_stand_app_url(url):
+    url = (url or "").strip()
+    if not url:
+        return True, ""
+    if not re.match(r"^https?://", url, re.I):
+        return False, "Адрес сервера должен начинаться с http:// или https://"
+    try:
+        import stand
+        stand.validate_base_url(url)
+        return True, ""
+    except Exception as e:
+        return False, str(e)[:250]
+
+
+@app.get("/api/projects/stand")
+def get_project_stand(name: str = ""):
+    info, err = _get_project_or_error(name)
+    if err:
+        return err
+    checked = info[0]
+    st = _load_project_settings(checked)
+    a, d = _stand_configs(st)
+    import stand
+    return {
+        "ok": True,
+        "name": checked,
+        "stand_enabled": bool(st.get("stand_enabled")),
+        "stand_app": stand.public_app_cfg(checked, a),
+        "stand_db": stand.public_db_cfg(checked, d),
+        "drivers": _stand_driver_status(),
+    }
+
+
+def _stand_driver_status():
+    try:
+        import stand
+        return stand.db_drivers_status()
+    except Exception:
+        return {"postgresql": False, "mssql": False, "mysql": False, "mariadb": False, "sqlite": True}
+
+
+class StandDriverInstallRequest(BaseModel):
+    name: str = ""
+    db_type: str
+
+
+@app.post("/api/projects/stand/drivers/install")
+def install_stand_driver(req: StandDriverInstallRequest):
+    """Устанавливает драйвер БД в bin\\db_drivers (bin\\python не меняется)."""
+    try:
+        import stand
+        drv = stand.install_driver_for_type(req.db_type)
+        return {"ok": True, "drivers": drv,
+                "message": "Драйвер для %s установлен." % req.db_type}
+    except Exception as e:
+        msg = str(e) if e.__class__.__name__ == "StandError" else "%s: %s" % (type(e).__name__, str(e)[:400])
+        log.warning("установка драйвера БД %s не удалась: %s", req.db_type, msg)
+        return JSONResponse(status_code=400, content={"ok": False, "error": msg, "drivers": _stand_driver_status()})
+
+
+@app.post("/api/projects/stand")
+def save_project_stand(req: StandSettingsRequest):
+    import stand
+    info, err = _get_project_or_error(req.name)
+    if err:
+        return err
+    checked = info[0]
+    st = _load_project_settings(checked)
+    prev_a, prev_d = _stand_configs(st)
+    new_a = dict(req.stand_app) if isinstance(req.stand_app, dict) else dict(prev_a)
+    new_d = dict(req.stand_db) if isinstance(req.stand_db, dict) else dict(prev_d)
+    # поле пароля, пришедшее случайно в словаре stand_app/stand_db, игнорируем — только отдельные поля
+    new_a.pop("password", None)
+    new_d.pop("password", None)
+    ok_url, url_err = _validate_stand_app_url(new_a.get("url") or "")
+    if not ok_url:
+        return JSONResponse(status_code=400, content={"ok": False, "error": url_err})
+    a, d = stand.normalize_cfg(new_a, new_d)
+    enabled = bool(st.get("stand_enabled")) if req.stand_enabled is None else bool(req.stand_enabled)
+    if enabled and not a.get("url") and not d.get("database"):
+        # разрешаем включить галочку и без полного заполнения (пользователь может сразу закрыть диалог? нет — предупредим мягко в UI)
+        pass
+    try:
+        stand.save_passwords(checked,
+                             app_password=req.app_password or None,
+                             db_password=req.db_password or None,
+                             clear_app_password=bool(req.clear_app_password),
+                             clear_db_password=bool(req.clear_db_password))
+        public_a = stand.public_app_cfg(checked, a)
+        public_d = stand.public_db_cfg(checked, d)
+        st["stand_enabled"] = enabled
+        st["stand_app"] = {k: v for k, v in public_a.items() if k != "has_password"}
+        st["stand_db"] = {k: v for k, v in public_d.items() if k != "has_password"}
+        with open(_settings_file(checked), "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False, indent=2)
+        try:
+            stand.reset_stand_runtime(checked)  # старые куки/токены сбрасываем при смене настроек
+        except Exception:
+            pass
+        log.info("стенд проекта %s: enabled=%s, server=%s, db=%s", checked, enabled, a.get("url"), d.get("type"))
+        return {"ok": True, "stand_enabled": enabled, "stand_app": public_a, "stand_db": public_d}
+    except Exception as e:
+        log.exception("ошибка сохранения настроек стенда проекта %r", checked)
+        return JSONResponse(status_code=500, content={"ok": False, "error": str(e)[:300]})
+
+
+class StandTestRequest(BaseModel):
+    name: str
+    target: str = "server"   # server | db
+    stand_app: dict | None = None   # необязательно: проверить ещё не сохранённые поля (кроме пароля)
+    stand_db: dict | None = None
+
+
+@app.post("/api/projects/stand/test")
+def test_project_stand(req: StandTestRequest):
+    import stand
+    info, err = _get_project_or_error(req.name)
+    if err:
+        return err
+    checked = info[0]
+    st = _load_project_settings(checked)
+    if req.stand_app is not None or req.stand_db is not None:
+        a0 = dict(req.stand_app) if isinstance(req.stand_app, dict) else st.get("stand_app", {})
+        d0 = dict(req.stand_db) if isinstance(req.stand_db, dict) else st.get("stand_db", {})
+        a0.pop("password", None)
+        d0.pop("password", None)
+        st = {"stand_app": a0, "stand_db": d0}
+    ws_root = project_dir(checked) or ""
+    try:
+        if req.target == "db":
+            res = stand.db_test_connection(checked, _cfg=st, _ws_root=ws_root)
+        else:
+            res = stand.app_test_connection(checked, _cfg=st, _ws_root=ws_root)
+    except Exception as e:
+        log.exception("проверка подключения стенда (%s) проекта %r не удалась", req.target, checked)
+        res = {"ok": False, "error": str(e)[:600]}
+    res["drivers"] = _stand_driver_status()
+    return res
 
 
 class ProjectRequest(BaseModel):
@@ -3028,6 +3280,12 @@ def delete_project(req: ProjectRequest):
         return JSONResponse(status_code=400, content={"ok": False, "error": "Отказ: удаление вне workspace запрещено"})
     try:
         shutil.rmtree(pdir)
+        try:
+            import stand as _stand_mod
+            _stand_mod.delete_passwords(checked)
+            _stand_mod.reset_stand_runtime(checked)
+        except Exception as _e:
+            log.warning("не удалось очистить ключи стенда удалённого проекта: %s", _e)
         log.info("проект удалён: %s", pdir)
         return {"ok": True}
     except Exception as e:

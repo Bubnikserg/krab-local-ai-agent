@@ -65,6 +65,18 @@ body {
 }
 .model-desc-src { font-size: 11px; color: var(--muted); margin: -4px 0 10px; }
 label.fld { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 4px; }
+#stand-overlay input[type=text], #stand-overlay input[type=password], #stand-overlay select, #stand-overlay input[type=number] {
+  width: 100%; padding: 7px 10px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--bg); color: var(--text); font-size: 13px; outline: none; box-sizing: border-box;
+}
+#stand-overlay input:focus, #stand-overlay select:focus { border-color: var(--accent); }
+#stand-overlay .st-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+#stand-overlay .st-row-3 { display: grid; grid-template-columns: 1.1fr 2.2fr 1fr; gap: 10px; }
+#stand-overlay fieldset { border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px 12px; margin: 10px 0 0; }
+#stand-overlay legend { font-size: 12.5px; font-weight: 600; color: var(--text); padding: 0 6px; }
+#stand-overlay .st-msg { font-size: 12px; margin: 6px 0 0; white-space: pre-wrap; }
+.stand-badge { font-size: 10px; color: var(--accent); margin-left: 4px; font-weight: 400; }
+
 input[type=text], input[list], select {
   width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px;
   background: var(--bg); color: var(--text); font-size: 13px; outline: none;
@@ -609,6 +621,7 @@ details.reason .reason-body {
 <div id="proj-menu" class="proj-menu">
   <button data-act="open" title="Открыть папку проекта в проводнике (окно выводится на передний план)">&#128193; Открыть папку</button>
   <button data-act="repo" title="Адрес git-репозитория проекта (Gitea/GitHub). Пусто — проект без репозитория">&#127942; Репозиторий…</button>
+  <button data-act="stand" title="Тестовый сервер и БД проекта: инструменты проверки для агента (HTTP-запросы, браузер, SQL, логи сервера)">&#129514; Стенд: сервер и БД…</button>
   <button data-act="rules" title="Правила.md — живой свод требований проекта: агент читает его перед каждой задачей и сам пополняет выявленными требованиями">&#128221; Правила проекта…</button>
   <label class="menu-check" title="Агент соблюдает стандарты разработки 1С: стиль BSL, управляемые формы, БСП, аккуратные запросы; доступна проверка кода bsl_check, если подключён BSL Language Server (настройки)">
     <input type="checkbox" id="proj-menu-onec"> Проект 1С
@@ -634,6 +647,169 @@ details.reason .reason-body {
       <button class="btn primary" id="git-repo-save" style="width:auto; padding:9px 16px;">Сохранить</button>
       <button class="btn" id="git-repo-clear" style="width:auto; padding:9px 16px;">Убрать репозиторий</button>
       <button class="btn" id="git-repo-cancel" style="width:auto; padding:9px 16px;">Отмена</button>
+    </div>
+  </div>
+</div>
+
+<!-- диалог «Стенд: сервер и БД» -->
+<div id="stand-overlay" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,.45); z-index:80; align-items:center; justify-content:center;">
+  <div style="background:var(--card); color:var(--text); border:1px solid var(--border); border-radius:14px; max-width:680px; width:94%; max-height:92vh; overflow-y:auto; padding:18px 22px; font-size:13.5px; line-height:1.45;">
+    <div style="display:flex; justify-content:space-between; align-items:center;">
+      <div style="font-size:17px; font-weight:600;">Стенд проекта <span id="stand-proj-name" style="color:var(--accent)"></span></div>
+      <button class="btn" id="stand-close" style="width:auto; padding:4px 10px;">✕</button>
+    </div>
+    <div style="font-size:12.5px; color:var(--muted); margin-top:4px;">
+      Инструменты проверяют <b>работающий</b> сервер и БД из настроек ниже. Галочка «Доступ в интернет» для них <b>не нужна</b>.
+      Доработки попадают на сервер как обычно (git → ваш скрипт обновления) — после этого модель сама проверяет результат.
+      Чтение (GET, SELECT, текст страницы, логи) доступно всегда; изменения (POST/клики/INSERT) — только в режиме «Полная автономность».
+    </div>
+    <label style="display:flex; gap:8px; align-items:center; margin:10px 0 2px; font-weight:600; cursor:pointer;">
+      <input type="checkbox" id="st-enabled"> Разрешить агенту инструменты стенда (сервер, БД, браузер, логи)
+    </label>
+
+    <fieldset>
+      <legend>Тестовый сервер</legend>
+      <label class="fld">Адрес сервера</label>
+      <input type="text" id="st-url" placeholder="http://localhost:8080" spellcheck="false" autocomplete="off">
+      <div class="st-row">
+        <div>
+          <label class="fld">Тип входа</label>
+          <select id="st-auth-type">
+            <option value="form">Форма входа (HTML form)</option>
+            <option value="json">JSON API (POST логина)</option>
+            <option value="basic">Basic Auth (заголовок)</option>
+            <option value="none">Без входа (авторизация не нужна)</option>
+          </select>
+        </div>
+        <div>
+          <label class="fld">URL входа</label>
+          <input type="text" id="st-login-url" placeholder="/login" spellcheck="false" autocomplete="off">
+        </div>
+      </div>
+      <div class="st-row">
+        <div>
+          <label class="fld">Логин</label>
+          <input type="text" id="st-user" placeholder="test_user" spellcheck="false" autocomplete="off">
+        </div>
+        <div>
+          <label class="fld">Пароль <span id="st-app-pw-badge" style="color:var(--accent)"></span></label>
+          <input type="password" id="st-app-pass" placeholder="не менять (если сохранён)" autocomplete="new-password">
+        </div>
+      </div>
+      <div class="st-row-3">
+        <div>
+          <label class="fld">Имя поля логина</label>
+          <input type="text" id="st-user-field" placeholder="username" spellcheck="false" autocomplete="off">
+        </div>
+        <div>
+          <label class="fld">Путь к папке логов сервера (logs)</label>
+          <input type="text" id="st-logs-dir" placeholder="C:\path\to\server\logs" spellcheck="false" autocomplete="off">
+        </div>
+        <div style="display:flex; align-items:flex-end; padding-bottom:4px;">
+          <label style="font-size:12px; display:flex; gap:5px; align-items:center; cursor:pointer;">
+            <input type="checkbox" id="st-ignore-ssl"> без SSL
+          </label>
+        </div>
+      </div>
+      <details style="margin-top:6px; font-size:12px; color:var(--muted);">
+        <summary style="cursor:pointer;">Тонкие настройки браузера и формы (необязательно)</summary>
+        <div class="st-row" style="margin-top:6px;">
+          <div>
+            <label class="fld">Имя поля пароля</label>
+            <input type="text" id="st-pass-field" placeholder="password" spellcheck="false" autocomplete="off">
+          </div>
+          <div>
+            <label class="fld">CSS поля логина (браузер)</label>
+            <input type="text" id="st-user-sel" placeholder="#login, input[name=login]" spellcheck="false" autocomplete="off">
+          </div>
+        </div>
+        <div class="st-row">
+          <div>
+            <label class="fld">CSS поля пароля (браузер)</label>
+            <input type="text" id="st-pass-sel" placeholder="input[type=password]" spellcheck="false" autocomplete="off">
+          </div>
+          <div>
+            <label class="fld">CSS кнопки входа (браузер)</label>
+            <input type="text" id="st-submit-sel" placeholder="button[type=submit]" spellcheck="false" autocomplete="off">
+          </div>
+        </div>
+      </details>
+      <div style="margin-top:8px; display:flex; gap:10px; align-items:center;">
+        <button class="btn" id="st-test-server" style="width:auto; padding:6px 12px;">Проверить сервер</button>
+        <label style="font-size:12px; color:var(--muted); display:flex; gap:4px; align-items:center; cursor:pointer;" title="Удалить сохранённый пароль сервера">
+          <input type="checkbox" id="st-clear-app-pass"> удалить пароль
+        </label>
+      </div>
+      <div class="st-msg" id="st-server-msg"></div>
+    </fieldset>
+
+    <fieldset>
+      <legend>База данных</legend>
+      <div class="st-row-3">
+        <div>
+          <label class="fld">Тип СУБД</label>
+          <select id="st-db-type">
+            <option value="postgresql">PostgreSQL</option>
+            <option value="mssql">MS SQL Server</option>
+            <option value="mysql">MySQL</option>
+            <option value="mariadb">MariaDB</option>
+            <option value="sqlite">SQLite (файл .db)</option>
+          </select>
+        </div>
+        <div id="st-db-host-wrap">
+          <label class="fld">Хост (сервер БД)</label>
+          <input type="text" id="st-db-host" placeholder="localhost" spellcheck="false" autocomplete="off">
+        </div>
+        <div id="st-db-port-wrap">
+          <label class="fld">Порт</label>
+          <input type="number" id="st-db-port" placeholder="5432" min="1" max="65535">
+        </div>
+      </div>
+      <div id="st-db-file-wrap" style="display:none;">
+        <label class="fld">Файл БД (относительно папки проекта)</label>
+        <input type="text" id="st-db-file" placeholder="data/base.db" spellcheck="false" autocomplete="off">
+      </div>
+      <div class="st-row">
+        <div id="st-db-name-wrap">
+          <label class="fld">Имя БД</label>
+          <input type="text" id="st-db-name" placeholder="mydb_test" spellcheck="false" autocomplete="off">
+        </div>
+        <div style="display:grid; grid-template-columns: 1fr 1fr; gap:8px;" id="st-db-userpw-wrap">
+          <div>
+            <label class="fld">Логин БД</label>
+            <input type="text" id="st-db-user" spellcheck="false" autocomplete="off">
+          </div>
+          <div>
+            <label class="fld">Пароль БД <span id="st-db-pw-badge" style="color:var(--accent)"></span></label>
+            <input type="password" id="st-db-pass" placeholder="не менять" autocomplete="new-password">
+          </div>
+        </div>
+      </div>
+      <div style="display:flex; gap:14px; align-items:center; flex-wrap:wrap; margin-top:4px;">
+        <button class="btn" id="st-test-db" style="width:auto; padding:6px 12px;">Проверить подключение к БД</button>
+        <label style="font-size:12px; display:flex; gap:4px; align-items:center; cursor:pointer;" title="Проверка SSL-сертификата БД">
+          <input type="checkbox" id="st-db-ssl" checked> проверка SSL БД
+        </label>
+        <label style="font-size:12px; color:var(--muted); display:flex; gap:4px; align-items:center; cursor:pointer;">
+          <input type="checkbox" id="st-clear-db-pass"> удалить пароль БД
+        </label>
+      </div>
+      <div class="st-msg" id="st-db-msg"></div>
+      <div id="st-drivers-note" style="font-size:11.5px; color:var(--muted); margin-top:6px;"></div>
+      <div style="display:flex; gap:10px; align-items:center; margin-top:6px; flex-wrap:wrap;">
+        <button class="btn" id="st-install-drv" style="width:auto; padding:5px 11px; font-size:12px;">Установить драйвер выбранной БД</button>
+        <span style="font-size:11.5px; color:var(--muted);">Ставится в <code>bin\db_drivers</code> — папка Python программы не меняется.</span>
+      </div>
+    </fieldset>
+
+    <div style="font-size:12px; color:var(--muted); margin-top:10px;">
+      Пароли шифруются DPAPI под вашей учётной записью и сохраняются в <code>bin\.env</code> (в git и <code>project.json</code> не попадают).
+      Модель пароли не видит и не передаёт в запросах. Рекомендуется указывать тестовую БД и пользователя с минимальными правами.
+    </div>
+    <div id="st-error" style="color:var(--danger); font-size:12.5px; min-height:18px; margin:8px 0;"></div>
+    <div style="display:flex; gap:10px; flex-wrap:wrap;">
+      <button class="btn primary" id="st-save" style="width:auto; padding:9px 16px;">Сохранить</button>
+      <button class="btn" id="st-cancel" style="width:auto; padding:9px 16px;">Отмена</button>
     </div>
   </div>
 </div>
@@ -732,6 +908,13 @@ const GROUP_B = [
   {name: "git_push", desc: "отправить ветку на сервер"},
   {name: "git_merge", desc: "слить ветку в текущую"}
 ];
+const GROUP_STAND = [
+  {name: "app_request", desc: "HTTP-запросы к тестовому серверу проекта"},
+  {name: "app_browser", desc: "страница сервера в браузере (клики, формы, скриншоты)"},
+  {name: "db_query", desc: "SQL-запросы к БД стенда"},
+  {name: "db_schema", desc: "структура таблиц БД стенда"},
+  {name: "app_server_log", desc: "логи сервера проекта"}
+];
 const GROUP_W = [
   {name: "fetch_url", desc: "открыть веб-страницу по адресу"}
 ];
@@ -749,6 +932,7 @@ function mkSession(key) {
     webAccess: false,             // «Доступ в интернет» — у проекта свой
     autoCode: true,               // «Выполнять код автоматически» — у проекта свой
     onec: false,                  // «Проект 1С» — правила 1С и проверка BSL
+    standEnabled: false,          // «Стенд: сервер и БД» — инструменты проверки сервера/БД
     loaded: false,                // история/настройки загружены с диска
     rendered: false,              // DOM чата построен
     streaming: false, controller: null,
@@ -1891,6 +2075,16 @@ function renderTools() {
   GROUP_W.forEach(t => ul.appendChild(toolLi(t, $("web-access").checked, "нужна галочка «Доступ в интернет»")));
   ul.appendChild(toolLi({name: "bsl_check", desc: "проверка кода 1С BSL Language Server'ом"},
     s.onec, "нужна галочка «Проект 1С» и подключённый BSL LS (настройки)"));
+  if (s.project) {
+    GROUP_STAND.forEach(t => {
+      const needsAuto = (t.name === "app_request") ? s.fullAutonomy : (s.fullAutonomy ? false : undefined);
+      ul.appendChild(toolLi(t, s.standEnabled,
+        "нужна галочка «Стенд: сервер и БД» в меню шестерёнки проекта",
+        t.name === "app_request" ? (s.fullAutonomy ? "GET/чтение сейчас" : "POST/PUT/DEL — только в полной автономности")
+        : t.name === "db_query" ? (s.fullAutonomy ? "SELECT" : "только SELECT")
+        : undefined));
+    });
+  }
 }
 /* подсказка у run_python_snippet: как сейчас выполняется код */
 function pythonRunHint() {
@@ -2097,7 +2291,8 @@ async function deleteProject(name) {
     chk.checked = false;
     fetch("/api/projects/git?name=" + encodeURIComponent(name)).then(r => r.json()).then(d => {
       if (current !== name) return;
-      note.textContent = d.git_repo ? "Репозиторий: " + d.git_repo : "Проект без репозитория";
+      note.textContent = (d.git_repo ? "Репозиторий: " + d.git_repo : "Проект без репозитория") +
+        (d.stand_enabled ? "\nСтенд: сервер и БД включены" : "");
       chk.checked = !!d.onec;   // сохранённое состояние галочки проекта
     }).catch(() => { note.textContent = ""; });
     // позиционируем у шестерёнки, не вылезая за экран
@@ -2154,6 +2349,201 @@ async function deleteProject(name) {
   $("git-repo-cancel").onclick = () => { $("git-repo-overlay").style.display = "none"; };
   overlayCloseGuard($("git-repo-overlay"), () => { $("git-repo-overlay").style.display = "none"; });
 
+  /* ======================= Стенд: сервер и БД ======================= */
+  let standTarget = null;
+  const DB_PORTS = { postgresql: 5432, mssql: 1433, mysql: 3306, mariadb: 3306, sqlite: "" };
+
+  function stSyncDbFields() {
+    const t = $("st-db-type").value;
+    const isLite = t === "sqlite";
+    $("st-db-host-wrap").style.display = isLite ? "none" : "";
+    $("st-db-port-wrap").style.display = isLite ? "none" : "";
+    $("st-db-name-wrap").style.display = isLite ? "none" : "";
+    $("st-db-userpw-wrap").style.display = isLite ? "none" : "";
+    $("st-db-file-wrap").style.display = isLite ? "" : "none";
+    if (!isLite && DB_PORTS[t]) $("st-db-port").placeholder = String(DB_PORTS[t]);
+  }
+  $("st-db-type").addEventListener("change", stSyncDbFields);
+
+  function stReadDrivers(drv) {
+    if (!drv) return;
+    const names = { postgresql: "psycopg", mssql: "pyodbc", mysql: "PyMySQL" };
+    const notes = [];
+    for (const k of ["postgresql", "mssql", "mysql"]) {
+      notes.push((drv[k] ? "✔ " : "— ") + names[k] + (drv[k] ? " установлен" : " (установится автоматически при первом запросе к этой БД)"));
+    }
+    $("st-drivers-note").textContent = "Драйверы: " + notes.join("  |  ") + "  |  ✔ SQLite встроен.";
+  }
+
+  window.openStandDialog = function (name) {
+    standTarget = name;
+    $("stand-proj-name").textContent = "«" + name + "»";
+    $("st-error").textContent = "";
+    $("st-server-msg").textContent = "";
+    $("st-db-msg").textContent = "";
+    $("st-app-pass").value = "";
+    $("st-db-pass").value = "";
+    $("st-clear-app-pass").checked = false;
+    $("st-clear-db-pass").checked = false;
+    $("stand-overlay").style.display = "flex";
+    fetch("/api/projects/stand?name=" + encodeURIComponent(name)).then(r => r.json()).then(d => {
+      if (!d.ok) { $("st-error").textContent = d.error || "Не удалось загрузить настройки стенда"; return; }
+      standTarget === name && fillStandForm(d);
+    }).catch(e => { $("st-error").textContent = "Ошибка загрузки: " + e; });
+  };
+
+  function fillStandForm(d) {
+    const a = d.stand_app || {}, b = d.stand_db || {};
+    $("st-enabled").checked = !!d.stand_enabled;
+    $("st-url").value = a.url || "";
+    $("st-auth-type").value = a.auth_type || "form";
+    $("st-login-url").value = a.login_url || "/login";
+    $("st-user").value = a.user || "";
+    $("st-user-field").value = a.user_field || "username";
+    $("st-pass-field").value = a.pass_field || "password";
+    $("st-logs-dir").value = a.logs_dir || "";
+    $("st-ignore-ssl").checked = !!a.ignore_ssl;
+    $("st-user-sel").value = a.user_sel || "";
+    $("st-pass-sel").value = a.pass_sel || "";
+    $("st-submit-sel").value = a.submit_sel || "";
+    $("st-app-pw-badge").textContent = a.has_password ? "(сохранён)" : "";
+    $("st-db-type").value = b.type || "postgresql";
+    $("st-db-host").value = b.host || "localhost";
+    $("st-db-port").value = b.port || 5432;
+    $("st-db-file").value = (b.type === "sqlite" ? b.database : "") || "";
+    $("st-db-name").value = (b.type !== "sqlite" ? b.database : "") || "";
+    $("st-db-user").value = b.user || "";
+    $("st-db-ssl").checked = b.ssl_verify !== false;
+    $("st-db-pw-badge").textContent = b.has_password ? "(сохранён)" : "";
+    stSyncDbFields();
+    stReadDrivers(d.drivers);
+  }
+
+  function collectStandPayload() {
+    const t = $("st-db-type").value;
+    const port = parseInt($("st-db-port").value, 10);
+    return {
+      name: standTarget,
+      stand_enabled: $("st-enabled").checked,
+      stand_app: {
+        url: $("st-url").value.trim(),
+        user: $("st-user").value,
+        auth_type: $("st-auth-type").value,
+        login_url: $("st-login-url").value.trim() || "/login",
+        user_field: $("st-user-field").value.trim() || "username",
+        pass_field: $("st-pass-field").value.trim() || "password",
+        user_sel: $("st-user-sel").value.trim(),
+        pass_sel: $("st-pass-sel").value.trim(),
+        submit_sel: $("st-submit-sel").value.trim(),
+        ignore_ssl: $("st-ignore-ssl").checked,
+        logs_dir: $("st-logs-dir").value.trim()
+      },
+      stand_db: {
+        type: t,
+        host: $("st-db-host").value.trim() || "localhost",
+        port: isNaN(port) ? DB_PORTS[t] : port,
+        database: t === "sqlite" ? $("st-db-file").value.trim() : $("st-db-name").value.trim(),
+        user: $("st-db-user").value,
+        ssl_verify: $("st-db-ssl").checked
+      },
+      app_password: $("st-app-pass").value || null,
+      db_password: $("st-db-pass").value || null,
+      clear_app_password: $("st-clear-app-pass").checked,
+      clear_db_password: $("st-clear-db-pass").checked
+    };
+  }
+
+  function closeStandDialog() { $("stand-overlay").style.display = "none"; standTarget = null; }
+  $("stand-close").onclick = closeStandDialog;
+  $("st-cancel").onclick = closeStandDialog;
+  overlayCloseGuard($("stand-overlay"), closeStandDialog);
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeStandDialog(); });
+
+  async function testStand(target, btn, msgEl) {
+    if (!standTarget) return;
+    const payload = collectStandPayload();
+    const body = { name: payload.name, target, stand_app: payload.stand_app, stand_db: payload.stand_db };
+    const oldText = btn.textContent;
+    btn.disabled = true; btn.textContent = "Проверка…";
+    msgEl.textContent = "Проверяю подключение…";
+    msgEl.style.color = "var(--muted)";
+    try {
+      // сначала сохраним введённый в поле пароль? Нет: проверка должна проверить РОВНО то, что в поле.
+      // Поэтому если в поле пароль введён — сохраним временно через /stand (с сохранением формы), иначе просто проверим.
+      if (payload.app_password || payload.db_password || payload.clear_app_password || payload.clear_db_password) {
+        const sr = await fetch("/api/projects/stand", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload)
+        });
+        const sd = await sr.json();
+        if (!sd.ok) { msgEl.textContent = "Сначала сохраните настройки: " + (sd.error || ""); msgEl.style.color = "var(--danger)"; return; }
+        if (sd.stand_app && sd.stand_app.has_password) $("st-app-pw-badge").textContent = "(сохранён)";
+        if (sd.stand_db && sd.stand_db.has_password) $("st-db-pw-badge").textContent = "(сохранён)";
+        $("st-app-pass").value = ""; $("st-db-pass").value = "";
+        $("st-clear-app-pass").checked = false; $("st-clear-db-pass").checked = false;
+      }
+      const res = await fetch("/api/projects/stand/test", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+      });
+      const d = await res.json();
+      msgEl.textContent = d.ok ? ("✔ " + (d.message || "OK")) : ("✘ " + (d.error || "не удалось подключиться"));
+      msgEl.style.color = d.ok ? "var(--accent)" : "var(--danger)";
+      stReadDrivers(d.drivers);
+    } catch (e) {
+      msgEl.textContent = "Ошибка проверки: " + e;
+      msgEl.style.color = "var(--danger)";
+    } finally {
+      btn.disabled = false; btn.textContent = oldText;
+    }
+  }
+
+  $("st-test-server").onclick = () => testStand("server", $("st-test-server"), $("st-server-msg"));
+  $("st-install-drv").onclick = async () => {
+    const btn = $("st-install-drv"), msgEl = $("st-db-msg");
+    const t = $("st-db-type").value;
+    if (t === "sqlite") { msgEl.textContent = "✔ Для SQLite драйвер уже встроен в Python."; msgEl.style.color = "var(--accent)"; return; }
+    const old = btn.textContent;
+    btn.disabled = true; btn.textContent = "Установка (1–2 мин)…";
+    msgEl.style.color = "var(--muted)";
+    msgEl.textContent = "Скачиваю драйвер с PyPI (если включён прокси в настройках КРАБа — скачивание пойдёт через него)…";
+    try {
+      const res = await fetch("/api/projects/stand/drivers/install", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: standTarget || "", db_type: t })
+      });
+      const d = await res.json();
+      msgEl.textContent = d.ok ? ("✔ " + (d.message || "Драйвер установлен.")) : ("✘ " + (d.error || "ошибка установки"));
+      msgEl.style.color = d.ok ? "var(--accent)" : "var(--danger)";
+      stReadDrivers(d.drivers);
+    } catch (e) {
+      msgEl.textContent = "Ошибка установки: " + e;
+      msgEl.style.color = "var(--danger)";
+    } finally {
+      btn.disabled = false; btn.textContent = old;
+    }
+  };
+  $("st-test-db").onclick = () => testStand("db", $("st-test-db"), $("st-db-msg"));
+
+  $("st-save").onclick = async () => {
+    if (!standTarget) return;
+    const payload = collectStandPayload();
+    $("st-error").textContent = "";
+    try {
+      const res = await fetch("/api/projects/stand", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload)
+      });
+      const d = await res.json();
+      if (!d.ok) { $("st-error").textContent = d.error || ("HTTP " + res.status); return; }
+      const s = session(standTarget);
+      s.standEnabled = !!d.stand_enabled;
+      if (currentKey === standTarget) renderTools();
+      $("status").textContent = s.standEnabled
+        ? ("Стенд проекта «" + standTarget + "» включён — агенту доступны инструменты сервера и БД.")
+        : ("Стенд проекта «" + standTarget + "» выключен.");
+      closeStandDialog();
+    } catch (e) {
+      $("st-error").textContent = "Ошибка сохранения: " + e;
+    }
+  };
+
   menu.addEventListener("click", (e) => {
     const act = e.target.getAttribute && e.target.getAttribute("data-act");
     if (!act || !current) return;
@@ -2161,6 +2551,7 @@ async function deleteProject(name) {
     closeMenu();
     if (act === "open") openProjectFolder(name);
     else if (act === "repo") openGitRepoDialog(name);
+    else if (act === "stand") openStandDialog(name);
     else if (act === "rules") {
       fetch("/api/projects/rules", {
         method: "POST", headers: { "Content-Type": "application/json" },
@@ -2204,6 +2595,7 @@ async function switchTo(key) {
       s.webAccess = !!p.settings.web_access;
       s.autoCode = p.settings.auto_code !== false;
       s.onec = !!p.settings.onec;
+      s.standEnabled = !!p.settings.stand_enabled;
       s.loaded = true;
       const h = await fetch("/api/chat_history?project=" + encodeURIComponent(s.project));
       const hd = await h.json();
