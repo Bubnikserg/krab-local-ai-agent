@@ -2626,7 +2626,7 @@ function renderHistory(s) {
     const toolResults = {};
     s.messages.forEach(m => { if (m.role === "tool" && m.tool_call_id) toolResults[m.tool_call_id] = m.content; });
     s.messages.forEach(m => {
-      if (m.role === "user") { addUserMsg(s, String(m.content == null ? "" : m.content)); return; }
+      if (m.role === "user") { if (m.system_nudge) return; addUserMsg(s, String(m.content == null ? "" : m.content)); return; }
       if (m.role !== "assistant") return;
       const turn = document.createElement("div");
       turn.className = "turn";
@@ -3050,7 +3050,7 @@ window.krabUsage = function (s, usage) {
     let n = 0;
     for (const m of s.messages) {
       if (!m || typeof m.content !== "string" || !m.content.trim()) continue;
-      if (m.role === "user") { lines.push("## Пользователь", "", m.content.trim(), ""); n++; }
+      if (m.role === "user" && !m.system_nudge) { lines.push("## Пользователь", "", String(m.content).trim(), ""); n++; }
       else if (m.role === "assistant") { lines.push("## КРАБ", "", m.content.trim(), ""); n++; }
     }
     if (!n) { $("status").textContent = "Чат пуст — экспортировать нечего."; return; }

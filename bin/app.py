@@ -94,8 +94,16 @@ API_RETRY_ATTEMPTS = 3    # попыток запроса к модели при
 API_RETRY_BASE_DELAY = 3  # сек ожидания перед повтором (растёт с номером попытки)
 LOOP_WARN_REPEATS = 4     # одинаковый вызов инструментов N раз подряд — напоминание модели
 LOOP_FORCE_REPEATS = 6    # ...— принудительный итог (защита от зацикливания)
-TOOL_CHARS_WARN = 150_000   # суммарный объём результатов инструментов за ход — напоминание
-TOOL_CHARS_FORCE = 300_000  # ...— принудительный итог (спасение контекста от постраничного чтения)
+TOOL_CHARS_WARN = 150_000   # суммарный объём результатов инструментов за ход — напоминание модели
+TOOL_CHARS_COMPACT = 300_000  # ...— старые результаты сжимаются, работа с инструментами ПРОДОЛЖАЕТСЯ
+TOOL_CHARS_FORCE = 1_200_000  # ...— принудительный итог (только аварийный рубеж после сжатия)
+TOOL_COMPACT_KEEP = 4       # сколько последних результатов инструментов оставлять в полном объёме
+TOOL_COMPACT_HEAD = 700     # ...— а из старых сколько символов начала+конца сохранять
+TOOL_COMPACT_MIN = 3000     # старый результат сжимается, только если он длиннее этого порога
+HISTORY_TOOL_HEAD = 400     # память о работе: сколько символов результата оставлять в сводке последнего хода
+HISTORY_TURN_TOOLS_MAX = 12_000  # ...— и общий предел сводки инструментов на один прошлый ход
+HISTORY_MAX_CHARS = 160_000 # верхний предел передаваемой между ходами истории
+IDLE_CONTINUE_MAX = 2       # сколько раз за ход вернуть модель в работу, если после «продолжай» она ответила текстом
 LENGTH_MAX_CONTINUES = 2    # сколько раз автоматически просить модель продолжить обрезанный ответ
 
 app = FastAPI(title="КРАБ")
@@ -882,6 +890,233 @@ def _text_only(msg):
     return msg
 
 
+def _is_system_nudge(m):
+    """Служебное сообщение стража/цикла, ошибочно отданное с ролью user (не реплика человека)."""
+    if not isinstance(m, dict) or m.get("role") != "user":
+        return False
+    if m.get("system_nudge"):
+        return True
+    c = m.get("content")
+    if not isinstance(c, str):
+        return False
+    t = c.lstrip()
+    return (
+        t.startswith("Служебное напоминание:")
+        or t.startswith("Результаты инструментов уже заняли слишком много контекста. Больше инструменты не вызывай")
+        or t.startswith("Ты повторяешь одни и те же вызовы инструментов без результата.")
+        or t.startswith("Твой ответ оказался пустым.")
+        or t.startswith("Продолжай ровно с места обрыва, не повторяя уже сказанное.")
+    )
+
+
+def _strip_system_nudges(messages):
+    return [m for m in messages if isinstance(m, dict) and not _is_system_nudge(m)]
+
+
+def _compact_tool_content(content):
+    """Ужимает старый результат инструмента, сохраняя начало (имена файлов/статусы) и конец (ошибки/итог)."""
+    if not isinstance(content, str):
+        content = str(content or "")
+    if len(content) <= TOOL_COMPACT_HEAD * 2 + 120:
+        return content
+    head = content[:TOOL_COMPACT_HEAD]
+    tail = content[-TOOL_COMPACT_HEAD:]
+    return ("%s\n…[старый результат инструмента сжат: было %d симв.]…\n%s"
+            % (head, len(content), tail))
+
+
+def _compact_old_tool_results(full_history, keep_last=TOOL_COMPACT_KEEP):
+    """Объёмный страж: сжимает старые role=tool в full_history, оставляя keep_last свежих нетронутыми.
+    Возвращает (сжато_сообщений, сэкономлено_символов)."""
+    idxs = [i for i, m in enumerate(full_history)
+            if isinstance(m, dict) and m.get("role") == "tool" and not m.get("_compacted")]
+    to_compact = idxs[:-keep_last] if keep_last > 0 else idxs
+    done, saved = 0, 0
+    for i in to_compact:
+        old = str(full_history[i].get("content") or "")
+        if len(old) <= TOOL_COMPACT_MIN:
+            continue
+        new = _compact_tool_content(old)
+        if len(new) < len(old):
+            m = dict(full_history[i])
+            m["content"] = new
+            m["_compacted"] = True
+            full_history[i] = m
+            done += 1
+            saved += len(old) - len(new)
+    return done, saved
+
+
+def _persistable_history(messages):
+    """Список сообщений для chat_history.json: без картинок, без флагов служебного контекста,
+    без служебных приказов стража с ролью user (именно они давали повторные «не вызывай инструменты»)."""
+    out = []
+    for m in _strip_system_nudges(messages):
+        if m.get("_discarded"):
+            continue
+        m2 = _text_only(m)
+        clean = {}
+        if m2.get("role") in ("user", "assistant", "tool"):
+            clean["role"] = m2["role"]
+        else:
+            continue
+        content = m2.get("content")
+        if content is not None and not isinstance(content, (str, list)):
+            content = str(content)
+        clean["content"] = content
+        if m2.get("tool_calls"):
+            clean["tool_calls"] = m2["tool_calls"]
+        if m2.get("tool_call_id"):
+            clean["tool_call_id"] = m2["tool_call_id"]
+        out.append(clean)
+    return out
+
+
+def _append_msg(lst, role, content):
+    """Добавляет текстовое сообщение, сливая соседние с той же ролью (API не любит user+user подряд)."""
+    if not content:
+        return
+    if lst and lst[-1]["role"] == role:
+        lst[-1]["content"] = lst[-1]["content"] + "\n\n" + content
+    else:
+        lst.append({"role": role, "content": content})
+
+
+def _build_turn_history(messages_in):
+    """История хода из браузерных сообщений для промпта модели.
+
+    Раньше браузер присылал и tool, и tool_calls, а сервер фильтром оставлял только текст user/assistant:
+    модель между ходами «забывала», что делала через инструменты, и слышала только свои отчёты и приказы стража.
+    Теперь:
+      - служебные приказы стража (роль user, но не от человека) вырезаются;
+      - блок работы с инструментами (assistant.tool_calls + role=tool) сворачивается в один компактный
+        текстовый блок внутри предыдущего assistant («чем и что проверяла»), без разрыва структуры API;
+      - последнее сообщение — реплика пользователя (для «продолжай» добавляется указание продолжать через инструменты).
+    """
+    # Вырезаем служебные приказы и пустые хвосты
+    items = []
+    for m in messages_in or []:
+        if not isinstance(m, dict) or _is_system_nudge(m) or m.get("_discarded"):
+            continue
+        role = m.get("role")
+        if role not in ("user", "assistant", "tool"):
+            continue
+        items.append(m)
+
+    # Разбиваем поток сообщений на «ходы» по репликам пользователя, чтобы дать полную сводку
+    # инструментов только для последнего прошлого хода, а старым — сжатую (экономия входных токенов).
+    turns = []
+    cur_turn = []
+    for m in items:
+        if m.get("role") == "user" and cur_turn:
+            turns.append(cur_turn)
+            cur_turn = []
+        cur_turn.append(m)
+    if cur_turn:
+        turns.append(cur_turn)
+
+    result = []
+    for t_idx, t_msgs in enumerate(turns):
+        is_recent_turn = (t_idx >= len(turns) - 2)
+        per_result_chars = HISTORY_TOOL_HEAD if is_recent_turn else 120
+        turn_budget = HISTORY_TURN_TOOLS_MAX if is_recent_turn else 2_500
+        pending_notes = []
+        notes_used = [0]
+
+        def _flush_notes():
+            if not pending_notes:
+                return
+            text = "\n".join(pending_notes)
+            if len(text) > turn_budget:
+                text = text[:turn_budget] + "\n…[сводка вызовов прошлого хода сокращена по объёму]"
+            pending_notes.clear()
+            _append_msg(result, "assistant",
+                        "[Инструменты, выполненные ранее в работе (уже учтены — не повторяй без нужды):]\n" + text)
+
+        i = 0
+        while i < len(t_msgs):
+            m = t_msgs[i]
+            role = m.get("role")
+            if role == "assistant" and m.get("tool_calls"):
+                tcs = m.get("tool_calls") or []
+                ac = m.get("content")
+                i += 1
+                tool_map = {}
+                while i < len(t_msgs) and t_msgs[i].get("role") == "tool":
+                    tool_map[str(t_msgs[i].get("tool_call_id") or "")] = t_msgs[i]
+                    i += 1
+                notes = []
+                for tc in tcs:
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function") or {}
+                    name = fn.get("name") or "tool"
+                    args = str(fn.get("arguments") or "").replace("\n", " ")
+                    lim = 160 if is_recent_turn else 70
+                    if len(args) > lim:
+                        args = args[:lim] + "…"
+                    tmsg = tool_map.get(str(tc.get("id") or ""))
+                    tcontent = str(tmsg.get("content") or "") if tmsg else ""
+                    if len(tcontent) > per_result_chars:
+                        tcontent = tcontent[:per_result_chars] + "…"
+                    tcontent = " ".join(tcontent.split())
+                    notes.append("- %s(%s) → %s" % (name, args, tcontent))
+                # порядок: что сказала → что сделала
+                if isinstance(ac, str) and ac.strip():
+                    _append_msg(result, "assistant", ac.strip())
+                pending_notes.extend(notes)
+                continue
+            if role == "tool":
+                tc_txt = str(m.get("content") or "")[:per_result_chars]
+                if tc_txt.strip():
+                    pending_notes.append("- результат инструмента → %s" % " ".join(tc_txt.split()))
+                i += 1
+                continue
+            _flush_notes()
+            c = m.get("content")
+            if isinstance(c, str) and c.strip():
+                _append_msg(result, role, c.strip())
+            i += 1
+        _flush_notes()
+
+    # Страховка от «хвоста из одних служебных сводок»: последнее должно быть сообщением пользователя
+    while result and result[-1]["role"] != "user":
+        result.pop()
+
+    # Если история разрослась сверх безопасного объёма — оставляем свежий конец целиком,
+    # а в начало подставляем пометку о начале видимого фрагмента (не режем пару user/assistant пополам).
+    total_chars = sum(len(str(m.get("content") or "")) for m in result)
+    if total_chars > HISTORY_MAX_CHARS and len(result) > 4:
+        kept = []
+        cur = 0
+        for m in reversed(result):
+            ln = len(str(m.get("content") or ""))
+            if kept and cur + ln > HISTORY_MAX_CHARS:
+                break
+            kept.append(m)
+            cur += ln
+        kept.reverse()
+        # не начинаем фрагмент с ответа без вопроса (сохраняем понятность, если предыдущий user рядом)
+        while kept and kept[0]["role"] != "user" and len(kept) > 1:
+            kept.pop(0)
+        first_user_idx = next((k for k, m in enumerate(result) if m.get("role") == "user"), None)
+        if first_user_idx is not None and result[first_user_idx] not in kept:
+            kept.insert(0, result[first_user_idx])
+        result = kept
+    return result
+
+
+_CONTINUE_RE = re.compile(
+    r"^\s*(?:продолжай(?:\s+работу)?|дальше|продолжи|продолжаем|продолжить|иди\s+дальше|го\s+дальше|"
+    r"continue|go\s+on|keep\s+going|продолжай\s+пожалуйста)[\s!.,:]*$",
+    re.IGNORECASE,
+)
+
+
+def _is_continue_prompt(text):
+    return bool(isinstance(text, str) and _CONTINUE_RE.match(text))
+
+
 def _file_link(rel_path, project):
     """Кликабельная ссылка на файл workspace через бэкенд (открывается в новой вкладке)."""
     link = "/api/file?path=" + quote(rel_path, safe="")
@@ -1626,8 +1861,7 @@ async def agent_stream(payload):
                            "tokens_in": 0, "tokens_out": 0, "tokens_total": 0})
             return
 
-    history = [{"role": m["role"], "content": m["content"]}
-               for m in messages_in if m.get("role") in ("user", "assistant") and m.get("content")]
+    history = _build_turn_history(messages_in)
     if not history:
         yield sse("error", {"message": "Пустой запрос: нет сообщения пользователя."})
         yield sse("done", {"messages": [], "cost_total": 0,
@@ -1676,7 +1910,7 @@ async def agent_stream(payload):
                                                full_history, tools_schemas, new_messages, web_access,
                                                auto_code):
                 yield event
-        log.info("завершено: новых сообщений=%d", len(new_messages))
+        log.info("завершено: новых сообщений=%d, передано в историю браузера=%d", len(new_messages), len(history))
     except (GeneratorExit, asyncio.CancelledError):
         log.warning("поток прерван клиентом (кнопка Стоп / закрытие страницы)")
         raise
@@ -1688,8 +1922,8 @@ async def agent_stream(payload):
                 hf = history_file(project)
                 os.makedirs(os.path.dirname(hf), exist_ok=True)
                 with open(hf, "w", encoding="utf-8") as f:
-                    json.dump([_text_only(m) for m in full_history[1:]], f,
-                              ensure_ascii=False, indent=2)  # без системного промпта и без картинок
+                    json.dump(_persistable_history(full_history[1:]), f,
+                              ensure_ascii=False, indent=2)  # без системного промпта, картинок и служебных приказов
                 log.info("история чата сохранена: %s (%d сообщений)", hf, len(full_history) - 1)
             except Exception:
                 log.exception("не удалось сохранить историю чата")
@@ -1736,9 +1970,25 @@ async def _run_agent_loop(client, model, temperature, full_autonomy, project,
     tokens_in = tokens_out = tokens_total = 0
     last_call_sig = None   # сигнатура последнего набора вызовов инструментов (анти-зацикливание)
     same_call_count = 0    # сколько итераций подряд повторяется один и тот же набор вызовов
-    tool_chars_total = 0   # суммарный объём результатов инструментов за ход (объёмный страж)
+    tool_chars_total = 0   # объём активных (ещё не сжатых) результатов инструментов (объёмный страж)
     volume_warned = False  # объёмное напоминание уже отдано
     length_continues = 0   # сколько раз уже продолжали обрезанный по длине ответ
+    tools_used_count = 0   # сколько инструментов реально выполнено за этот ход
+    idle_nudges = 0        # сколько раз возвращали модель в работу после пустого «продолжай»
+
+    # Короткое «продолжай» от пользователя: помогаем модели понять, что работа НЕ закончена
+    last_real_user = next((m for m in reversed(full_history)
+                           if isinstance(m, dict) and m.get("role") == "user" and not m.get("system_nudge")), None)
+    is_continue_turn = bool(last_real_user and _is_continue_prompt(last_real_user.get("content")))
+    if is_continue_turn and tools_schemas and last_real_user in full_history:
+        pos = full_history.index(last_real_user)
+        full_history.insert(pos + 1, {
+            "role": "user", "system_nudge": True,
+            "content": "Инструкция к «продолжай»: продолжи выполнение незавершённой задачи конкретными действиями "
+                       "через инструменты — прочитай нужные файлы, запусти проверки, внеси правки, проверь на стенде. "
+                       "Не пересказывай прошлый итог и не ограничивайся обещанием продолжить. Если для продолжения не "
+                       "хватает контекста файлов — прочитай их заново через инструменты.",
+        })
 
     iteration = 0
     while True:  # без лимита: цикл завершает модель финальным ответом, «Стоп» или сторож тишины
@@ -2002,19 +2252,37 @@ async def _run_agent_loop(client, model, temperature, full_autonomy, project,
                 new_messages.append({"role": "tool", "tool_call_id": tc["id"], "content": clipped})
                 executed_ids.add(tc["id"])
                 tool_chars_total += len(clipped)
+                tools_used_count += 1
 
-                # --- объёмный страж: постраничное чтение больших файлов сжигает контекст ---
-                if tool_chars_total >= TOOL_CHARS_FORCE:
-                    force_summary = True
-                    break
-                if tool_chars_total >= TOOL_CHARS_WARN and not volume_warned:
+                # --- объёмный страж: сжимает старые результаты, но НЕ останавливает работу ---
+                if tool_chars_total >= TOOL_CHARS_COMPACT:
+                    done_n, saved_n = _compact_old_tool_results(full_history, keep_last=TOOL_COMPACT_KEEP)
+                    tool_chars_total = max(0, tool_chars_total - saved_n)
+                    if done_n:
+                        yield sse("notice", {"message": "Объёмный страж: старые результаты инструментов сжаты (%d шт., −%d симв.) — работа продолжается." % (done_n, saved_n)})
+                        log.info("объёмный страж: сжато %d старых результатов (−%d симв.), работа продолжается", done_n, saved_n)
+                        if not volume_warned:
+                            volume_warned = True
+                        if tool_chars_total >= TOOL_CHARS_FORCE:
+                            force_summary = True
+                            break
+                        # лёгкое напоминание модели только в контексте текущего хода (не в истории чата)
+                        full_history.append({
+                            "role": "user", "system_nudge": True,
+                            "content": "Служебное напоминание: старые результаты инструментов сжаты для экономии контекста. "
+                                       "Продолжай работу через инструменты, но не читай большие файлы целиком постранично — "
+                                       "используй search_in_files для точечного поиска и читай только нужные фрагменты.",
+                        })
+                    elif tool_chars_total >= TOOL_CHARS_FORCE:
+                        force_summary = True
+                        break
+                elif tool_chars_total >= TOOL_CHARS_WARN and not volume_warned:
                     volume_warned = True
-                    nudge = ("Служебное напоминание: результаты инструментов уже заняли очень много контекста. "
-                             "Прекрати постраничное чтение больших файлов: используй search_in_files для точечного "
-                             "поиска, читай только нужные фрагменты или подводи итог.")
-                    full_history.append({"role": "user", "content": nudge})
-                    new_messages.append({"role": "user", "content": nudge})
-                    log.warning("объёмный страж: %d симв. результатов — напоминание модели", tool_chars_total)
+                    nudge = ("Служебное напоминание: результаты инструментов уже заняли много контекста. "
+                             "Продолжай работу, но не читай большие файлы целиком постранично: используй search_in_files "
+                             "для точечного поиска и читай только нужные фрагменты.")
+                    full_history.append({"role": "user", "system_nudge": True, "content": nudge})
+                    log.warning("объёмный страж: %d симв. результатов — напоминание модели (работа продолжается)", tool_chars_total)
 
             if force_summary:
                 log.warning("объёмный страж: результатов инструментов %d симв. — принудительный итог", tool_chars_total)
@@ -2028,9 +2296,10 @@ async def _run_agent_loop(client, model, temperature, full_autonomy, project,
                     full_history.append({"role": "tool", "tool_call_id": tc["id"], "content": note})
                     new_messages.append({"role": "tool", "tool_call_id": tc["id"], "content": note})
                 yield sse("notice", {"message": "Результаты инструментов заняли слишком много контекста — запрашиваю итог работы."})
-                full_history.append({"role": "user", "content": "Результаты инструментов уже заняли слишком много контекста. "
-                                                               "Больше инструменты не вызывай — подведи итог сделанной работы: "
-                                                               "что сделано, какие файлы созданы или изменены, что осталось."})
+                full_history.append({"role": "user", "system_nudge": True,
+                                     "content": "Результаты инструментов уже заняли слишком много контекста. "
+                                                "Больше инструменты не вызывай — подведи итог сделанной работы: "
+                                                "что сделано, какие файлы созданы или изменены, что осталось."})
                 final_msg = {"role": "assistant", "content": ""}
                 text_acc = []
                 try:
@@ -2055,15 +2324,15 @@ async def _run_agent_loop(client, model, temperature, full_autonomy, project,
             if same_call_count == LOOP_WARN_REPEATS:
                 nudge = ("Служебное напоминание: ты уже %d раз вызываешь одни и те же инструменты с теми же "
                          "аргументами. Результаты лежат в истории выше — прочитай их, используй и действуй иначе." % same_call_count)
-                full_history.append({"role": "user", "content": nudge})
-                new_messages.append({"role": "user", "content": nudge})
+                full_history.append({"role": "user", "system_nudge": True, "content": nudge})
                 log.warning("зацикливание: одинаковые вызовы инструментов %d раз подряд — напоминание модели", same_call_count)
             elif same_call_count >= LOOP_FORCE_REPEATS:
                 log.warning("зацикливание: одинаковые вызовы инструментов %d раз подряд — принудительный итог", same_call_count)
                 yield sse("notice", {"message": "Модель зациклилась на одних и тех же вызовах — запрашиваю итог работы."})
-                full_history.append({"role": "user", "content": "Ты повторяешь одни и те же вызовы инструментов без результата. "
-                                                               "Больше инструменты не вызывай — подведи итог сделанной работы: "
-                                                               "что сделано, какие файлы созданы или изменены, что помешало."})
+                full_history.append({"role": "user", "system_nudge": True,
+                                     "content": "Ты повторяешь одни и те же вызовы инструментов без результата. "
+                                                "Больше инструменты не вызывай — подведи итог сделанной работы: "
+                                                "что сделано, какие файлы созданы или изменены, что помешало."})
                 final_msg = {"role": "assistant", "content": ""}
                 text_acc = []
                 try:
@@ -2084,11 +2353,29 @@ async def _run_agent_loop(client, model, temperature, full_autonomy, project,
 
         # Финальный ответ (или ответ без инструментов). Сюда попадаем только когда
         # накопленных вызовов инструментов нет (иначе — ветка выше).
+        if (is_continue_turn and tools_used_count == 0 and tools_schemas
+                and idle_nudges < IDLE_CONTINUE_MAX and assistant_content
+                and finish_reason != "length"):
+            idle_nudges += 1
+            log.info("после «продолжай» модель ответила текстом без инструментов — мягкий возврат в работу %d/%d",
+                     idle_nudges, IDLE_CONTINUE_MAX)
+            yield sse("notice", {"message": "Модель ответила текстом без действий — возвращаю к выполнению задачи (%d/%d)…" % (idle_nudges, IDLE_CONTINUE_MAX)})
+            draft = {"role": "assistant", "content": assistant_content, "_discarded": True}
+            full_history.append(draft)
+            full_history.append({
+                "role": "user", "system_nudge": True,
+                "content": "Служебное напоминание: пользователь попросил продолжить работу, а ты ответила текстом, "
+                           "не выполнив ни одного действия. Продолжи задачу СЕЙЧАС через вызов инструментов "
+                           "(прочитай нужные файлы, выполни код, проверь результат). Если ты уверена, что задача уже "
+                           "полностью завершена — не вызывай инструменты, а кратко (2–3 предложения) напиши, что именно "
+                           "уже сделано и как это проверено.",
+            })
+            continue
         final_msg = {"role": "assistant", "content": assistant_content}
         if not assistant_content and iteration > 0:
             # модель закончила работу без текста — не «финишируем молча»: один раз просим итог
             yield sse("notice", {"message": "Модель завершила работу без ответа — запрашиваю итог."})
-            full_history.append({"role": "user", "content": "Твой ответ оказался пустым. Подведи итог сделанной работы: "
+            full_history.append({"role": "user", "system_nudge": True, "content": "Твой ответ оказался пустым. Подведи итог сделанной работы: "
                                                            "что сделано, какие файлы созданы или изменены."})
             text_acc = []
             try:
@@ -3510,7 +3797,8 @@ def get_chat_history(project: str = ""):
         return {"ok": True, "project": name, "messages": []}
     try:
         with open(hf, "r", encoding="utf-8") as f:
-            return {"ok": True, "project": name, "messages": json.load(f)}
+            msgs = json.load(f)
+        return {"ok": True, "project": name, "messages": _persistable_history(msgs) if isinstance(msgs, list) else []}
     except Exception as e:
         return {"ok": False, "project": name, "messages": [], "error": str(e)[:300]}
 
