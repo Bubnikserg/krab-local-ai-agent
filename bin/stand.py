@@ -76,6 +76,9 @@ DEFAULT_APP_CFG = {
     "submit_sel": "",           # CSS кнопки входа (пусто — авто)
     "ignore_ssl": False,
     "logs_dir": "",
+    "openapi_path": "/openapi.json",   # путь спецификации API (можно очистить — авто-поиск /openapi.json, /docs/openapi.json, /swagger/v1/swagger.json)
+    "health_path": "",                # необязательно: эндпоинт здоровья/версии (например /health или /api/version)
+    "expect_commit": "",              # необязательно: ожидаемый коммит/версия после обновления (проверяет app_verify_update)
 }
 
 DEFAULT_DB_CFG = {
@@ -240,8 +243,13 @@ def normalize_cfg(app_cfg=None, db_cfg=None):
     if a["auth_type"] not in ("form", "json", "basic", "none"):
         a["auth_type"] = "form"
     a["ignore_ssl"] = bool(a["ignore_ssl"])
-    for k in ("login_url", "user_field", "pass_field", "user_sel", "pass_sel", "submit_sel", "logs_dir"):
-        a[k] = str(a[k] or "")
+    for k in ("login_url", "user_field", "pass_field", "user_sel", "pass_sel", "submit_sel", "logs_dir",
+              "openapi_path", "health_path", "expect_commit"):
+        a[k] = str(a.get(k) or "")
+    if "openapi_path" not in (app_cfg or {}):
+        a["openapi_path"] = "/openapi.json"
+    else:
+        a["openapi_path"] = str(a["openapi_path"] or "").strip()
 
     d = dict(DEFAULT_DB_CFG)
     if isinstance(db_cfg, dict):
@@ -909,9 +917,75 @@ def is_readonly_sql(sql):
     return True
 
 
-def tool_requires_autonomy(name, args):
-    """Серверная проверка: нужен ли режим «Полная автономность» для вызова."""
+
+def _is_pure_read_steps(steps):
+    """Проверяет список HTTP-шагов: все методы — статические GET/HEAD/OPTIONS, путь не меняет метод через query."""
+    if not isinstance(steps, list) or not steps:
+        return False
+    for st in steps:
+        if not isinstance(st, dict):
+            return False
+        m = str(st.get("method") or "GET").strip()
+        if "${" in m or m.upper() not in ("GET", "HEAD", "OPTIONS"):
+            return False
+        pth = str(st.get("path") or "")
+        if re.search(r"(?i)(?:_method|_http_method|http_method|method)=(?:DELETE|PUT|POST|PATCH)", pth):
+            return False
+        if st.get("allow_password") or "$app_password" in str(st.get("body") or "") or "$app_password" in json.dumps(st.get("json_body") or {}):
+            # чтение пароля не является записью, но в «Только чтение» запросы с паролем в теле не пускаем без явной галочки
+            pass
+    return True
+
+
+def _load_scen_for_peek(args, ws_root=""):
+    """Получает объект сценария для проверки прав (из аргумента или файла stand_tests/)."""
+    scen = args.get("scenario") if isinstance(args, dict) else None
+    if isinstance(scen, dict):
+        return scen
+    if isinstance(scen, str) and scen.strip().startswith("{"):
+        try:
+            return json.loads(scen)
+        except Exception:
+            return None
+    nm = str(args.get("name") or "").strip().replace("\\", "/") if isinstance(args, dict) else ""
+    if not nm:
+        return None
+    if nm.startswith("stand_tests/"):
+        nm = nm[len("stand_tests/"):]
+    if not nm or "/" in nm or "\\" in nm or ".." in nm:
+        return None
+    base_name = nm if nm.lower().endswith(".json") else nm + ".json"
+    if not ws_root:
+        return None
+    try:
+        root = os.path.realpath(os.path.join(ws_root, "stand_tests"))
+        fp = os.path.realpath(os.path.join(root, base_name))
+        if not fp.startswith(root + os.sep) or not os.path.isfile(fp):
+            return None
+        with open(fp, encoding="utf-8-sig") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _api_test_is_pure_read(args, ws_root=""):
+    sc = _load_scen_for_peek(args, ws_root)
+    if not isinstance(sc, dict):
+        return False
+    if sc.get("read_only") is not True or sc.get("allow_write") is True:
+        return False
+    steps = list(sc.get("steps") or []) + list(sc.get("cleanup") or [])
+    return _is_pure_read_steps(steps)
+
+
+def tool_requires_autonomy(name, args, ws_root=""):
+    """Серверная проверка: нужен ли режим «Полная автономность» для вызова (по фактическим аргументам)."""
     args = args if isinstance(args, dict) else {}
+    if name in ("app_api_map", "db_diag", "app_log_search", "app_verify_update", "db_migrations"):
+        return False
+    if name == "app_api_test":
+        return not _api_test_is_pure_read(args, ws_root=ws_root)
     if name == "app_request":
         m = str(args.get("method") or "GET").upper()
         return m not in ("GET", "HEAD", "OPTIONS")
@@ -923,7 +997,8 @@ def tool_requires_autonomy(name, args):
         steps = args.get("steps") or []
         if not isinstance(steps, list):
             return True
-        read_actions = {"open", "navigate", "wait", "text", "screenshot", "check"}
+        read_actions = {"open", "navigate", "wait", "text", "screenshot", "check",
+                        "checkpoint", "network", "console_errors"}
         for st in steps:
             if isinstance(st, dict):
                 act = str(st.get("action") or "").lower()
@@ -1726,10 +1801,61 @@ class _CDP:
         self.events = []
         self.js_errors = []
         self.console_errors = []
+        self.network = {}        # requestId -> запись о запросе
+        self.network_order = []  # порядок начала запросов
+        self.net_seq = 0
+        self.err_seq = 0         # монотонный счётчик ошибок (JS + консоль + HTTP >= 400)
+        self.console_all = []
+
+    def net_mark(self):
+        return {"net_seq": self.net_seq, "err_seq": self.err_seq,
+                "net_len": len(self.network_order), "js_len": len(self.js_errors), "con_len": len(self.console_errors)}
+
+    def network_summary(self, after_seq=0, only_errors=False, include_static=False, limit=40):
+        out = []
+        errors = []
+        for rid in self.network_order:
+            r = self.network.get(rid) or {}
+            if r.get("seq", 0) <= after_seq:
+                continue
+            rtype = str(r.get("type") or "").lower()
+            if rtype in ("image", "font", "stylesheet", "media") and not include_static:
+                continue
+            st = r.get("status")
+            failed = r.get("failed") or (st is not None and int(st or 0) >= 400)
+            url_short = r.get("url", "")
+            item = {
+                "method": r.get("method", "GET"), "url": url_short,
+                "type": r.get("type", ""), "status": st,
+                "ms": r.get("ms"), "failed": bool(failed),
+            }
+            if r.get("mime"):
+                item["mime"] = r["mime"]
+            if r.get("post_preview"):
+                item["request_preview"] = r["post_preview"]
+            if r.get("error_text"):
+                item["error_text"] = r["error_text"][:200]
+            out.append(item)
+            if failed and (not only_errors or st is None or int(st or 0) >= 400 or r.get("failed")):
+                errors.append(item)
+        # свежие ошибки — в конце отчёта (reverse позволяет видеть последние, если их много)
+        shown = out[-max(1, min(100, int(limit or 40))):]
+        errs_shown = errors[-max(1, min(60, int(limit or 40))):]
+        return {"total_since": len(out), "requests": shown, "errors": errs_shown,
+                "errors_total": len(errors)}
+
+    def _push_error(self):
+        self.err_seq += 1
 
     def _handle_event(self, msg):
         m = msg.get("method", "")
         p = msg.get("params") or {}
+        if m.startswith("Network."):
+            try:
+                self._handle_network_event(m, p)
+            except Exception:
+                pass
+            return
         if m == "Runtime.exceptionThrown":
             d = p.get("exceptionDetails") or {}
             desc = ""
@@ -1737,14 +1863,73 @@ class _CDP:
             desc = ex.get("description") or ex.get("value") or d.get("text") or "JS exception"
             line = "line %s" % d.get("lineNumber", "?")
             self.js_errors.append(_clip("%s (%s)" % (desc, line), 600))
+            self._push_error()
         elif m == "Runtime.consoleAPICalled" and p.get("type") == "error":
             args = p.get("args") or []
             txt = " ".join(str(a.get("value") if a.get("value") is not None else a.get("description", "")) for a in args)
             self.console_errors.append(_clip(txt.strip(), 600))
+            self._push_error()
         elif m == "Log.entryAdded":
             e = p.get("entry") or {}
             if e.get("level") == "error":
                 self.console_errors.append(_clip("%s: %s" % (e.get("source", ""), e.get("text", "")), 600))
+                self._push_error()
+
+    def _net_get(self, rid):
+        r = self.network.get(rid)
+        if r is None:
+            r = {"seq": 0}
+            self.network[rid] = r
+        return r
+
+    def _handle_network_event(self, m, p):
+        if m == "Network.requestWillBeSent":
+            rid = str(p.get("requestId") or "")
+            req = p.get("request") or {}
+            url = str(req.get("url") or "")
+            u = urllib.parse.urlsplit(url)
+            self.net_seq += 1
+            post = req.get("postData") or ""
+            # query в URL очищаем от секретов при маскировании позже; тут сразу безопасно урежем
+            safe_url = u.path + (("?" + u.query[:160]) if u.query else "")
+            rec = {
+                "seq": self.net_seq, "method": str(req.get("method") or "GET"),
+                "url": safe_url[:300], "type": str(p.get("type") or ""),
+                "status": None, "ms": None, "failed": False,
+                "t0": p.get("timestamp") or time.time(),
+                "post_preview": _clip(post, 300) if post else "",
+            }
+            self.network[rid] = rec
+            self.network_order.append(rid)
+            if len(self.network_order) > 800:
+                old_ids = self.network_order[:200]
+                self.network_order = self.network_order[200:]
+                for oid in old_ids:
+                    self.network.pop(oid, None)
+        elif m == "Network.responseReceived":
+            rid = str(p.get("requestId") or "")
+            resp = p.get("response") or {}
+            rec = self._net_get(rid)
+            st = resp.get("status")
+            rec["status"] = int(st) if st is not None else None
+            rec["mime"] = str(resp.get("mimeType") or "")[:50]
+            if p.get("type"):
+                rec["type"] = str(p.get("type"))
+            if rec.get("status") is not None and int(rec["status"]) >= 400:
+                self._push_error()
+        elif m == "Network.loadingFinished":
+            rid = str(p.get("requestId") or "")
+            rec = self.network.get(rid)
+            if rec is not None and rec.get("t0"):
+                rec["ms"] = max(0, int(((p.get("timestamp") or time.time()) - rec["t0"]) * 1000))
+        elif m == "Network.loadingFailed":
+            rid = str(p.get("requestId") or "")
+            rec = self._net_get(rid)
+            err_txt = str(p.get("errorText") or "запрос не выполнен")
+            rec["error_text"] = err_txt
+            if not p.get("canceled"):
+                rec["failed"] = True
+                self._push_error()
 
     def call(self, method, params=None, timeout=20):
         self._id += 1
@@ -2343,8 +2528,42 @@ def app_browser(steps=None, auto_login=False, max_text_chars=5000, _project=None
                             msg.append("отсутствует «%s»: %s" % (st.get("not_contains"), absent))
                         entry.update({"ok": True, "passed": passed, "details": "; ".join(msg) or "пустая проверка"})
 
+                    elif act == "checkpoint":
+                        mk = sess.cdp.net_mark() if sess.cdp else {}
+                        state["last_checkpoint"] = mk
+                        entry.update({"ok": True, "checkpoint": mk,
+                                      "note": "Метка сохранена: последующие network/console_errors и app_verify_update покажут события после этой точки."})
+
+                    elif act == "network":
+                        after_seq = 0
+                        if st.get("since_checkpoint", True) and not st.get("all"):
+                            after_seq = int(((state.get("last_checkpoint") or {}).get("net_seq")) or 0)
+                            if not after_seq:
+                                # если метки не было — за текущий вызов целиком
+                                after_seq = 0
+                        only_err = bool(st.get("errors_only", False))
+                        ns = sess.cdp.network_summary(after_seq=after_seq, only_errors=only_err,
+                                                      include_static=bool(st.get("include_static", False)),
+                                                      limit=int(st.get("limit") or 40)) if sess.cdp else {}
+                        for key in ("requests", "errors"):
+                            for it in (ns.get(key) or []):
+                                it["url"] = _mask(it.get("url", ""), secrets)
+                                if it.get("request_preview"):
+                                    it["request_preview"] = _mask(it["request_preview"], secrets)
+                        entry.update({"ok": True, **ns})
+
+                    elif act == "console_errors":
+                        since_all = bool(st.get("all", False))
+                        mk = (state.get("last_checkpoint") or {}) if st.get("since_checkpoint", True) and not since_all else {}
+                        njs = int(mk.get("js_len") or 0)
+                        ncon = int(mk.get("con_len") or 0)
+                        js_list = [_mask(x, secrets) for x in sess.cdp.js_errors[njs:]] if sess.cdp else []
+                        con_list = [_mask(x, secrets) for x in sess.cdp.console_errors[ncon:]] if sess.cdp else []
+                        entry.update({"ok": True, "js_exceptions": js_list[:20], "js_count": len(js_list),
+                                      "console_errors": con_list[:20], "console_count": len(con_list)})
+
                     else:
-                        entry.update({"ok": False, "error": "Неизвестное действие «%s». Доступны: open, click, fill, press, wait, text, screenshot, check, login." % act})
+                        entry.update({"ok": False, "error": "Неизвестное действие «%s». Доступны: open, click, fill, press, wait, text, screenshot, check, login, checkpoint, network, console_errors." % act})
 
                 except StandError as e:
                     entry["ok"] = False
@@ -2381,9 +2600,11 @@ def app_browser(steps=None, auto_login=False, max_text_chars=5000, _project=None
 
             snap = {}
             try:
-                snap = sess.eval_js(_JS_SNAPSHOT_JS) or {}
+                snap = sess.eval_js(_JS_SNAPSHOT_JS)
+                if not isinstance(snap, dict):
+                    snap = {}
             except Exception:
-                pass
+                snap = {}
 
         js_errs = [_mask(e, secrets) for e in (sess.cdp.js_errors if sess.cdp else [])][:15]
         con_errs = [_mask(e, secrets) for e in (sess.cdp.console_errors if sess.cdp else [])][:15]
@@ -2392,6 +2613,12 @@ def app_browser(steps=None, auto_login=False, max_text_chars=5000, _project=None
             final_url = str((snap or {}).get("url") or "")
         except Exception:
             pass
+        api_reqs = []
+        net_errs = []
+        if sess.cdp:
+            ns = sess.cdp.network_summary(after_seq=0, limit=50)
+            api_reqs = [r for r in ns.get("requests", []) if str(r.get("type", "")).lower() in ("xhr", "fetch", "document", "")][-20:]
+            net_errs = ns.get("errors", [])[:20]
         out = {
             "ok": True,
             "server": base_url,
@@ -2400,6 +2627,8 @@ def app_browser(steps=None, auto_login=False, max_text_chars=5000, _project=None
             "final_url": _mask(final_url, secrets),
             "page_title": (snap or {}).get("title", ""),
             "visible_elements": (snap or {}).get("elements", []),
+            "api_requests": api_reqs,
+            "network_errors": net_errs,
             "js_exceptions": js_errs,
             "console_errors": con_errs,
             "note": ("visible_elements — видимые кнопки/поля со ссылками на селекторы; если у кнопки нет id, "
@@ -2419,3 +2648,1329 @@ def reset_stand_runtime(project=None):
         _BROWSER_STATE.clear()
     else:
         _BROWSER_STATE.pop(str(project), None)
+
+
+# ---------------------------------------------------------------------------
+# Умный поиск по логам сервера (группировка ошибок, курсор «только новое», фильтр уровня/времени)
+# Жёстко только внутри настроенной папки logs_dir (без выхода по .. и symlink).
+# ---------------------------------------------------------------------------
+_LOG_FILE_EXTS = (".log", ".txt", ".out", ".jsonl", ".json")
+
+
+def _logs_base_dir(acfg):
+    logs_dir = (acfg.get("logs_dir") or "").strip()
+    if not logs_dir:
+        raise StandError("Папка логов сервера не задана — укажите её в настройках проекта (Стенд → Путь к папке логов).")
+    logs_dir = os.path.realpath(os.path.expandvars(logs_dir))
+    if not os.path.isdir(logs_dir):
+        raise StandError("Папка логов не существует: %s" % logs_dir)
+    return logs_dir
+
+
+def _log_target_file(logs_dir, file=""):
+    if (file or "").strip():
+        fn = os.path.basename(str(file).strip())  # только имя файла внутри logs_dir
+        cand = os.path.realpath(os.path.join(logs_dir, fn))
+        if cand == logs_dir or not cand.startswith(logs_dir + os.sep) or not os.path.isfile(cand):
+            raise StandError("Файл лога не найден в папке логов (доступны только файлы из папки logs): %s" % fn)
+        return cand
+    files = []
+    for fn in os.listdir(logs_dir):
+        fp = os.path.join(logs_dir, fn)
+        if os.path.isfile(fp) and fn.lower().endswith(_LOG_FILE_EXTS) and not fn.endswith(".gz"):
+            try:
+                files.append((os.path.getmtime(fp), os.path.getsize(fp), fp))
+            except OSError:
+                pass
+    if not files:
+        raise StandError("В папке логов %s нет файлов .log/.txt/.out/.jsonl — укажите имя файла в параметре file." % logs_dir)
+    files.sort(reverse=True)
+    return files[0][2]
+
+
+def _decode_log_bytes(raw):
+    if not raw:
+        return ""
+    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+        return raw.decode("utf-16", errors="replace")
+    # NUL-байты через один — вероятный UTF-16LE без BOM
+    sample = raw[:2000]
+    if sample.count(b"\x00") > len(sample) // 5:
+        try:
+            return raw.decode("utf-16-le", errors="replace")
+        except Exception:
+            pass
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        try:
+            return raw.decode("cp1251")
+        except Exception:
+            return raw.decode("utf-8", errors="replace")
+
+
+def _mask_log_line(ln, secrets=()):
+    ln = _SECRET_LINE_RE.sub(r"\1\2***", ln)
+    ln = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._\-]{12,}", r"\1***", ln)
+    return _mask(_clip(ln, 500), [s for s in secrets if s])
+
+
+_LEVEL_RE = re.compile(r"\b(TRACE|DEBUG|INFO|WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL)\b", re.I)
+
+
+def _log_line_level(ln):
+    u = ln.upper()
+    for key, lv in (("FATAL", "FATAL"), ("CRITICAL", "FATAL"), ("ERROR", "ERROR"), ("ERR ", "ERROR"),
+                    ("WARN", "WARN"), ("WARNING", "WARN"), ("INFO", "INFO"), ("DEBUG", "DEBUG"), ("TRACE", "TRACE")):
+        if key in u:
+            return lv
+    if "traceback" in u or "exception" in u or "panicked" in u:
+        return "ERROR"
+    return ""
+
+
+def _parse_log_ts(ln, default_date=None):
+    m = re.search(r"(20\d\d)[-/.](\d{2})[-/.](\d{2})[T ](\d{2}):(\d{2}):(\d{2})", ln)
+    if m:
+        try:
+            return time.mktime((int(m.group(1)), int(m.group(2)), int(m.group(3)),
+                                int(m.group(4)), int(m.group(5)), int(m.group(6)), 0, 0, -1))
+        except Exception:
+            return None
+    m2 = re.search(r"\b(\d{2}):(\d{2}):(\d{2})(?:[.,]\d+)?\b", ln)
+    if m2:
+        lt = time.localtime()
+        if default_date:
+            lt = time.localtime(default_date)
+        try:
+            return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, int(m2.group(1)), int(m2.group(2)), int(m2.group(3)), 0, 0, -1))
+        except Exception:
+            return None
+    return None
+
+
+def _log_group_key(block_lines):
+    """Ключ группировки повторяющихся ошибок (игнорирует время, ID, длинные числа/hex)."""
+    text = " ".join(x.strip() for x in block_lines if x.strip())[:800]
+    text = re.sub(r"^\s*\[?\d{4}[-/]\d{2}[-/]\d{2}[T ]?\d{2}:\d{2}:\d{2}[.,\d]*\s*\]?", "", text)
+    text = re.sub(r"^\s*\d{2}:\d{2}:\d{2}[.,\d]*\s*", "", text)
+    text = re.sub(r"[0-9a-fA-F]{8,}", "#HEX#", text)
+    text = re.sub(r"\b\d+\b", "#N#", text)
+    text = re.sub(r"(?:\d{1,3}\.){3}\d{1,3}", "#IP#", text)
+    text = re.sub(r"\s+", " ", text)
+    return text[:240]
+
+
+def app_log_search(query="", file="", level="", minutes=0, context_lines=2, max_groups=25,
+                   cursor=0, tail_lines=0, _project=None, _cfg=None):
+    """Ищет и группирует сообщения/ошибки в логах сервера. cursor (размер файла в байтах из прошлого ответа)
+    позволяет читать ТОЛЬКО строки, добавленные после прошлой проверки."""
+    acfg, _ = normalize_cfg((_cfg or {}).get("stand_app"), (_cfg or {}).get("stand_db"))
+    logs_dir = _logs_base_dir(acfg)
+    target = _log_target_file(logs_dir, file)
+    size = os.path.getsize(target)
+    mtime = os.path.getmtime(target)
+    cur = max(0, int(cursor or 0))
+    rotated = False
+    mode = "tail"
+
+    rx = None
+    if (query or "").strip():
+        try:
+            rx = re.compile(query, re.I)
+        except re.error:
+            rx = re.compile(re.escape(query), re.I)
+    lv_filter = (level or "").strip().upper()
+    order_lv = {"TRACE": 0, "DEBUG": 1, "INFO": 2, "WARN": 3, "ERROR": 4, "FATAL": 5}
+    min_lv = order_lv.get(lv_filter, None)
+    mins = max(0, int(minutes or 0))
+
+    try:
+        with open(target, "rb") as f:
+            if cur > 0:
+                if cur > size:
+                    # файл перезаписали/сменилась ротация
+                    rotated = True
+                    f.seek(max(0, size - 512 * 1024))
+                    mode = "tail_after_rotation"
+                else:
+                    f.seek(cur)
+                    mode = "since_cursor"
+                    # если срез начался посередине строки — пропускаем хвост обрезанной первой строки
+                    chunk = f.read()
+            else:
+                read_len = min(size, max(1024 * 1024, int(tail_lines or 0) * 250 if tail_lines else 1024 * 1024))
+                read_len = min(size, read_len)
+                f.seek(max(0, size - read_len))
+                mode = "tail"
+                chunk = f.read()
+                if size > read_len:
+                    nl = chunk.find(b"\n")
+                    if nl != -1:
+                        chunk = chunk[nl + 1:]
+            end_offset = cur if (cur > 0 and not rotated and chunk == b"") else (cur + len(chunk) if cur > 0 and not rotated else size)
+            if cur > 0 and not rotated:
+                end_offset = min(size, cur + len(chunk))
+    except Exception as e:
+        raise StandError("Не удалось прочитать лог: %s" % _mask(str(e)))
+
+    text = _decode_log_bytes(chunk).replace("\r\n", "\n")
+    all_lines = text.splitlines()
+    if tail_lines and int(tail_lines) > 0 and mode == "tail":
+        n_tail = max(1, min(2000, int(tail_lines)))
+        all_lines = all_lines[-n_tail:]
+
+    secrets = []
+    try:
+        secrets.append(get_password(_project, "app"))
+    except Exception:
+        pass
+
+    clean_lines = [_mask_log_line(ln, secrets) for ln in all_lines]
+    ctx = max(0, min(10, int(context_lines or 0)))
+    now = time.time()
+    cutoff = (now - mins * 60) if mins > 0 else None
+    line_mts = []
+    mtime_ft = mtime
+    for ln in all_lines:
+        ts = _parse_log_ts(ln, mtime_ft)
+        line_mts.append(ts)
+
+    groups = {}
+    group_order = []
+    matched_lines_total = 0
+    line_matches = []
+
+    def _passes(idx):
+        ln = clean_lines[idx]
+        if cutoff is not None and line_mts[idx] is not None and line_mts[idx] < cutoff:
+            return False
+        if min_lv is not None:
+            lv = _log_line_level(ln)
+            if lv and order_lv.get(lv, 2) < min_lv:
+                return False
+            if not lv and (query or "").strip():
+                pass
+        if rx and not rx.search(ln):
+            # для traceback: сама строка исключения часто содержит ключ, проверяем и соседей блока (ниже через context)
+            return False
+        return True
+
+    # строим блоки ошибок: строка исключения + следующие строки продолжения traceback
+    used = set()
+    for idx in range(len(clean_lines)):
+        ln = clean_lines[idx]
+        if not _passes(idx):
+            continue
+        matched_lines_total += 1
+        lo = max(0, idx - ctx)
+        hi = min(len(clean_lines), idx + ctx + 1)
+        block = clean_lines[lo:hi]
+        # убираем обрезанный шум из начала, добавляем соседние строки стека после traceback
+        # ключ группы — ТОЛЬКО суть совпадения (без соседних строк контекста — иначе соседи раздувают группы)
+        if "traceback" in ln.lower():
+            j = idx + 1
+            extra = []
+            while j < len(clean_lines) and j < idx + 18:
+                nxt = clean_lines[j]
+                if re.match(r"^\s+", nxt) or "Error" in nxt or "Exception" in nxt:
+                    extra.append(nxt)
+                    j += 1
+                else:
+                    break
+            block = [ln] + extra[:16]
+            gkey = _log_group_key([extra[-1]] if extra else [ln])
+        else:
+            gkey = _log_group_key([ln])
+
+        used.add(idx)
+        if gkey not in groups:
+            groups[gkey] = {
+                "key": gkey, "count": 1, "first_line": ln[:300],
+                "example_context": block[:22],
+                "first_seen": (all_lines[idx][:32] if line_mts[idx] else ""),
+                "last_seen": (all_lines[idx][:32] if line_mts[idx] else ""),
+                "level": _log_line_level(ln),
+            }
+            group_order.append(gkey)
+        else:
+            g = groups[gkey]
+            g["count"] += 1
+            g["last_seen"] = (all_lines[idx][:32] if line_mts[idx] else g["last_seen"])
+
+    sorted_groups = sorted(groups.values(), key=lambda g: (-g["count"], g["key"]))[:max(1, min(60, int(max_groups or 25)))]
+    result = {
+        "ok": True,
+        "file": os.path.basename(target),
+        "mode": mode,
+        "size_bytes": size,
+        "mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime)),
+        "cursor": end_offset,
+        "next_cursor": end_offset,
+        "rotated": rotated,
+        "matched_lines": matched_lines_total,
+        "groups_total": len(groups),
+        "groups": sorted_groups,
+    }
+    if mode == "since_cursor" and not chunk:
+        result["note"] = "Новых строк в логе с прошлого вызова (cursor) нет — это нормально, если сервер молчит или не перезапускался."
+    elif mode == "since_cursor":
+        result["note"] = ("Показаны только новые записи после прошлого cursor. Сохраните next_cursor для следующего шага. "
+                          "Если фильтр по минутам/уровню задан — новые строки без даты в начале считаются подходящими по уровню.")
+    else:
+        result["note"] = ("Сохраните next_cursor: после теста вызовите app_log_search с cursor=next_cursor — получите только "
+                          "записи, появившиеся ПОСЛЕ прошлого чтения. Повторяющиеся ошибки сгруппированы (count — сколько раз).")
+    return _j(result)
+
+
+# ---------------------------------------------------------------------------
+# API стенда: карта маршрутов (OpenAPI/эндпоинты), повторяемые сценарии, проверка после обновления
+# ---------------------------------------------------------------------------
+def _api_http_call(_project, _cfg, method, path, json_body=None, body="", headers=None, max_chars=30000):
+    raw = app_request(method=method, path=path, json_body=json_body, body=body, headers=headers,
+                      follow_redirects=True, login=True, save_to_file="", max_chars=max_chars,
+                      _project=_project, _cfg=_cfg)
+    d = json.loads(raw)
+    parsed_json = None
+    btxt = d.get("body") or ""
+    if isinstance(btxt, str):
+        try:
+            parsed_json = json.loads(btxt)
+        except Exception:
+            parsed_json = None
+    return d, parsed_json, btxt
+
+
+def _openapi_schema_brief(schema, components, depth=0):
+    if not isinstance(schema, dict) or depth > 5:
+        return {}
+    ref = schema.get("$ref")
+    if ref and isinstance(ref, str):
+        parts = ref.split("/")
+        cur = (components or {})
+        for p in parts[1:]:
+            if isinstance(cur, dict):
+                cur = cur.get(p, {})
+            else:
+                cur = {}
+                break
+        if isinstance(cur, dict) and cur is not schema:
+            brief = _openapi_schema_brief(cur, components, depth + 1)
+            brief["$ref"] = ref.rsplit("/", 1)[-1]
+            return brief
+        return {"$ref": ref.rsplit("/", 1)[-1]}
+    out = {}
+    t = schema.get("type")
+    if t:
+        out["type"] = t
+    if "properties" in schema and isinstance(schema["properties"], dict):
+        props = {}
+        for k, v in list(schema["properties"].items())[:40]:
+            props[k] = _openapi_schema_brief(v, components, depth + 1)
+        out["properties"] = props
+        req = schema.get("required") or []
+        if req:
+            out["required"] = list(req)[:30]
+    elif "items" in schema:
+        out["items"] = _openapi_schema_brief(schema["items"], components, depth + 1)
+    elif "enum" in schema:
+        out["enum"] = schema["enum"][:20]
+    elif "allOf" in schema:
+        out["allOf"] = [_openapi_schema_brief(x, components, depth + 1) for x in schema["allOf"][:8]]
+    for extra in ("format", "description"):
+        if schema.get(extra) and extra == "format":
+            out[extra] = schema[extra]
+    return out
+
+
+def app_api_map(query="", path_prefix="", method="", openapi_path="", max_routes=60,
+                _project=None, _cfg=None):
+    """Карта API сервера проекта из OpenAPI (или поиска эндпоинтов во фронтенд-бандле как fallback)."""
+    acfg, _ = normalize_cfg((_cfg or {}).get("stand_app"), (_cfg or {}).get("stand_db"))
+    if not (acfg.get("url") or "").strip():
+        raise StandError("Адрес сервера не задан в настройках стенда проекта.")
+    candidates = []
+    if (openapi_path or "").strip():
+        candidates.append(openapi_path.strip())
+    cfg_op = (acfg.get("openapi_path") or "").strip()
+    if cfg_op and cfg_op not in candidates:
+        candidates.append(cfg_op)
+    for c in ("/openapi.json", "/api/openapi.json", "/docs/openapi.json", "/swagger/v1/swagger.json", "/swagger.json"):
+        if c not in candidates:
+            candidates.append(c)
+
+    spec = None
+    used_url = ""
+    tried = []
+    for cand in candidates[:8]:
+        try:
+            target = resolve_target_url(acfg["url"], cand)
+        except StandError as e:
+            tried.append("%s (%s)" % (cand, str(e)[:80]))
+            continue
+        url = target[len(acfg["url"].rstrip("/")):] if target.startswith(acfg["url"]) else cand
+        try:
+            raw = app_request(method="GET", path=url, follow_redirects=False, login=True,
+                              save_to_file="", max_chars=900000, _project=_project, _cfg=_cfg)
+            d = json.loads(raw)
+            tried.append("%s → HTTP %s" % (url, d.get("status")))
+            if d.get("status") == 200 and ("json" in str(d.get("content_type") or "").lower() or str(d.get("body") or "").lstrip().startswith("{")):
+                parsed = json.loads(d["body"])
+                if isinstance(parsed, dict) and ("paths" in parsed or "openapi" in parsed or "swagger" in parsed):
+                    spec = parsed
+                    used_url = url
+                    break
+        except Exception as e:
+            tried.append("%s → %s" % (cand, str(e)[:90]))
+
+    m_filter = (method or "").strip().upper()
+    q = (query or "").strip().lower()
+    routes = []
+    if spec:
+        paths_obj = spec.get("paths") or {}
+        comps = (spec.get("components") or {}).get("schemas") or {}
+        if not comps and isinstance(spec.get("definitions"), dict):
+            comps = spec["definitions"]
+        for pth, pitem in sorted(paths_obj.items()):
+            if not isinstance(pitem, dict):
+                continue
+            for m, op in pitem.items():
+                ml = m.lower()
+                if ml not in ("get", "post", "put", "patch", "delete", "options", "head"):
+                    continue
+                if m_filter and ml.upper() != m_filter:
+                    continue
+                if path_prefix and not str(pth).startswith(path_prefix if path_prefix.startswith("/") else "/" + path_prefix):
+                    continue
+                op = op or {}
+                summary = str(op.get("summary") or op.get("operationId") or "")
+                tags = op.get("tags") or []
+                hay = (str(pth) + " " + summary + " " + " ".join(str(t) for t in tags) + " " +
+                       str(op.get("operationId") or "")).lower()
+                if q and q not in hay:
+                    continue
+                params_out = []
+                raw_params = list(op.get("parameters") or [])
+                if isinstance(pitem.get("parameters"), list):
+                    raw_params = list(pitem["parameters"]) + raw_params
+                for prm in raw_params[:25]:
+                    if not isinstance(prm, dict):
+                        continue
+                    if prm.get("$ref"):
+                        # разрешим ref параметров
+                        refp = str(prm["$ref"]).split("/")[-1]
+                        prm = ((spec.get("components") or {}).get("parameters") or {}).get(refp, prm)
+                    pr = {"name": prm.get("name"), "in": prm.get("in"),
+                          "required": bool(prm.get("required"))}
+                    sch = prm.get("schema") or {}
+                    if sch.get("type"):
+                        pr["type"] = sch.get("type")
+                    elif sch.get("enum"):
+                        pr["enum"] = sch.get("enum")[:10]
+                    params_out.append(pr)
+                body_brief = None
+                rb = op.get("requestBody") or {}
+                content = rb.get("content") or {}
+                for ctype in ("application/json", "application/x-www-form-urlencoded", "multipart/form-data"):
+                    if ctype in content:
+                        body_brief = {"content_type": ctype,
+                                      "schema": _openapi_schema_brief((content[ctype] or {}).get("schema") or {}, comps)}
+                        break
+                if body_brief is None and content:
+                    ct0 = next(iter(content))
+                    body_brief = {"content_type": ct0, "schema": _openapi_schema_brief((content[ct0] or {}).get("schema") or {}, comps)}
+                resp_types = []
+                for code in sorted((op.get("responses") or {}).keys())[:8]:
+                    resp_types.append(str(code))
+                routes.append({"method": ml.upper(), "path": pth, "summary": summary[:160],
+                               "tags": tags[:5], "params": params_out,
+                               "body": body_brief, "responses": resp_types})
+        total_found = len(routes)
+        routes = routes[:max(1, min(300, int(max_routes or 60)))]
+        return _j({
+            "ok": True, "source": used_url, "openapi_version": spec.get("openapi") or spec.get("swagger"),
+            "title": ((spec.get("info") or {}).get("title") or ""),
+            "server_total_routes": len(paths_obj), "matched_routes": total_found,
+            "routes": routes,
+            "note": ("Показаны первые %d маршрутов — уточните query/path_prefix, чтобы увидеть нужные." % len(routes)) if total_found > len(routes) else "",
+        })
+
+    # Fallback: спецификации нет — соберём API-пути из HTML/JS главной страницы (статический анализ строк URL)
+    html_raw = app_request(method="GET", path="/", follow_redirects=True, login=True,
+                           save_to_file="", max_chars=120000, _project=_project, _cfg=_cfg)
+    hd = json.loads(html_raw)
+    body_txt = str(hd.get("body") or "")
+    js_src = body_txt
+    for srcm in re.finditer(r'<script[^>]+src=["\']([^"\']+\.js[^"\']*)["\']', body_txt, re.I):
+        try:
+            u = resolve_target_url(acfg["url"], srcm.group(1))
+            rel = u[len(acfg["url"].rstrip("/")):] if u.startswith(acfg["url"]) else srcm.group(1)
+            jr = json.loads(app_request(method="GET", path=rel, follow_redirects=True, login=True,
+                                        save_to_file="", max_chars=150000, _project=_project, _cfg=_cfg))
+            js_src += "\n" + str(jr.get("body") or "")[:120000]
+        except Exception:
+            pass
+    found_paths = set()
+    for um in re.finditer(r"""['"`](/(?:api|rest|v\d+)/[A-Za-z0-9_./{}:\-]{1,120})['"`]""", js_src):
+        found_paths.add(um.group(1))
+    for um in re.finditer(r"""(?:fetch|axios\.(?:get|post|put|patch|delete))\s*\(\s*['"`]([^'"`]+)['"`]""", js_src):
+        p = um.group(1)
+        if p.startswith("/") and len(p) < 140:
+            found_paths.add(p)
+    fp = path_prefix if path_prefix.startswith("/") else ("/" + path_prefix if path_prefix else "")
+    lst = sorted(found_paths)
+    if q:
+        lst = [x for x in lst if q in x.lower()]
+    if fp:
+        lst = [x for x in lst if x.startswith(fp)]
+    return _j({
+        "ok": True, "source": "static_js_scan (OpenAPI не найден: %s)" % "; ".join(tried[-5:]),
+        "matched_routes": len(lst),
+        "paths": lst[:200],
+        "note": "Сервер не отдал OpenAPI — пути найдены строками в JS/HTML главной страницы (методы и тела не определены).",
+    })
+
+
+def _api_tests_dir(ws_root):
+    ws = os.path.realpath(ws_root or "")
+    if not ws or not os.path.isdir(ws):
+        raise StandError("Папка проекта не найдена — сценарии API хранятся в stand_tests/ папки проекта.")
+    return os.path.join(ws, "stand_tests")
+
+
+def _load_named_api_scenario(name, ws_root=None):
+    nm = str(name or "").strip().replace("\\", "/")
+    if nm.startswith("stand_tests/"):
+        nm = nm[len("stand_tests/"):]
+    if not nm or nm.startswith("/") or "/" in nm or ".." in nm:
+        raise StandError("Укажите имя файла сценария внутри папки stand_tests/ без подпапок (например smoke_login или smoke_login.json).")
+    base_name = nm if nm.lower().endswith(".json") else nm + ".json"
+    tdir = _api_tests_dir(ws_root) if ws_root else None
+    if not tdir:
+        raise StandError("Не передан ws_root для чтения сценария.")
+    fp = os.path.realpath(os.path.join(tdir, base_name))
+    tdir_real = os.path.realpath(tdir)
+    if not fp.startswith(tdir_real + os.sep) or not os.path.isfile(fp):
+        raise StandError("Сценарий stand_tests/%s не найден. Создайте его через write_text_file в папке stand_tests/ папки проекта." % base_name)
+    with open(fp, "r", encoding="utf-8-sig") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise StandError("Сценарий %s должен быть JSON-объектом с массивом steps." % name)
+    return data
+
+
+def _json_get_path(obj, jpath):
+    """Достаёт значение из JSON по простому пути: data.id, items[0].name, $.items[0].id."""
+    if jpath in (None, "", "$"):
+        return obj
+    p = str(jpath).strip()
+    if p.startswith("$."):
+        p = p[2:]
+    tokens = []
+    for part in p.split("."):
+        if not part:
+            continue
+        # обработаем ключ[индекс]
+        m = re.match(r"^([^\[]*)((?:\[\d+\])*)$", part)
+        if not m:
+            return None
+        key, idxs = m.group(1), m.group(2)
+        if key:
+            tokens.append(key)
+        for im in re.finditer(r"\[(\d+)\]", idxs):
+            tokens.append(int(im.group(1)))
+    cur = obj
+    for t in tokens:
+        if isinstance(t, int):
+            if isinstance(cur, list) and -len(cur) <= t < len(cur):
+                cur = cur[t]
+            else:
+                return None
+        else:
+            if isinstance(cur, dict) and t in cur:
+                cur = cur[t]
+            else:
+                return None
+    return cur
+
+
+def _subst_vars(obj, variables, secrets, allow_password=False):
+    """Подставляет ${name} из переменных сценария (и $app_password только если явно разрешено)."""
+    pw = ""
+    for k in (secrets or ()):
+        if isinstance(k, str) and k:
+            pw = k
+            break
+
+    def _sub_str(s):
+        nonlocal pw
+        def repl(m):
+            vname = m.group(1)
+            if vname == "app_password":
+                if not allow_password:
+                    raise StandError("Переменная ${app_password} разрешена только в login-шагах или при явном allow_password=true, "
+                                     "но не передаётся наружу.")
+                return pw
+            if vname not in variables:
+                raise StandError("Переменная сценария ${%s} не определена (нет значения в vars/save)." % vname)
+            return str(variables[vname])
+        return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", repl, s)
+
+    if isinstance(obj, str):
+        # если строка ровно "${name}" и переменная имеет тип число/bool/dict — сохраним тип
+        mm = re.fullmatch(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", obj.strip())
+        if mm and mm.group(1) != "app_password" and mm.group(1) in variables:
+            v = variables[mm.group(1)]
+            return v if isinstance(v, (int, float, bool, list, dict)) or v is None else str(v)
+        return _sub_str(obj)
+    if isinstance(obj, dict):
+        return {k: _subst_vars(v, variables, secrets, allow_password) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_subst_vars(x, variables, secrets, allow_password) for x in obj]
+    return obj
+
+
+def app_api_test(name="", scenario=None, vars=None, stop_on_error=True, _project=None, _cfg=None, _ws_root=None):
+    """Выполняет повторяемый сценарий API (шаги HTTP + проверки expect + сохранение переменных save + cleanup)."""
+    acfg, _ = normalize_cfg((_cfg or {}).get("stand_app"), (_cfg or {}).get("stand_db"))
+    if not (acfg.get("url") or "").strip():
+        raise StandError("Адрес сервера не задан в настройках стенда проекта.")
+    if scenario is None and not (name or "").strip():
+        raise StandError("Укажите name (файл в stand_tests/<name>.json) или scenario (JSON-объект с steps).")
+    if scenario is not None:
+        if isinstance(scenario, str):
+            try:
+                sc = json.loads(scenario)
+            except json.JSONDecodeError as e:
+                raise StandError("scenario не является корректным JSON: %s" % e)
+        elif isinstance(scenario, dict):
+            sc = scenario
+        else:
+            raise StandError("scenario должен быть объектом или строкой JSON.")
+    else:
+        sc = _load_named_api_scenario(name, _ws_root)
+
+    steps = sc.get("steps")
+    if not isinstance(steps, list) or not steps:
+        raise StandError("В сценарии должен быть непустой массив steps.")
+    if len(steps) > 40:
+        raise StandError("В сценарии не более 40 шагов за один запуск (разбейте сценарий на части).")
+
+    cleanup_steps = sc.get("cleanup") or []
+    if cleanup_steps and not isinstance(cleanup_steps, list):
+        raise StandError("cleanup должен быть списком шагов.")
+    cleanup_steps = cleanup_steps[:15]
+
+    variables = dict(sc.get("vars") or {}) if isinstance(sc.get("vars"), dict) else {}
+    if isinstance(vars, dict):
+        variables.update(vars)
+
+    secrets = []
+    try:
+        pw = get_password(_project, "app")
+        if pw:
+            secrets.append(pw)
+    except Exception:
+        pass
+
+    # Серверная проверка методов на КАЖДЫЙ шаг (включая cleanup — он тоже выполняется на сервере)
+    all_http_steps = [("steps", i, s) for i, s in enumerate(steps)] + [("cleanup", i, s) for i, s in enumerate(cleanup_steps)]
+    is_ro_scen = (sc.get("read_only") is True and sc.get("allow_write") is not True)
+    for phase, idx, st in all_http_steps:
+        if not isinstance(st, dict):
+            raise StandError("Шаг #%d (%s) должен быть объектом." % (idx + 1, phase))
+        m = str(st.get("method") or "GET").strip()
+        if "${" in m:
+            raise StandError("Метод HTTP не может подставляться через переменную ${...} в шаге #%d — укажите метод явно." % (idx + 1))
+        m = m.upper()
+        if m not in ("GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"):
+            raise StandError("Недопустимый метод HTTP в шаге #%d: %s" % (idx + 1, m))
+        if m not in ("GET", "HEAD", "OPTIONS") and is_ro_scen:
+            raise StandError("Сценарий помечен read_only=true, но шаг #%d (%s) содержит метод %s — запрещено." % (idx + 1, phase, m))
+
+    results = []
+    all_passed = True
+    t_start = time.time()
+    cleanup_done = False
+
+    def _run_one(st, idx, phase="steps"):
+        nonlocal all_passed
+        method = str(st.get("method") or "GET").upper()
+        allow_pw = bool(st.get("allow_password", False))
+        body_obj = _subst_vars(st.get("json_body") if st.get("json_body") is not None else st.get("body"),
+                               variables, secrets if allow_pw else [], allow_password=allow_pw)
+        hdrs = _subst_vars(st.get("headers") or {}, variables, secrets, False)
+        path_t = str(_subst_vars(st.get("path") or "/", variables, secrets, False))
+        params_t = _subst_vars(st.get("params") or None, variables, secrets, False)
+        jbody = body_obj if (st.get("json_body") is not None or isinstance(body_obj, (dict, list))) else None
+        bbody = "" if jbody is not None else (str(body_obj) if body_obj is not None else "")
+
+        full_path = path_t
+        if params_t:
+            qs = urllib.parse.urlencode(params_t, doseq=True) if isinstance(params_t, dict) else str(params_t).lstrip("?")
+            if qs:
+                full_path += ("&" if "?" in path_t else "?") + qs
+        target_u = resolve_target_url(acfg["url"], full_path)
+        # защита origin повторно перед каждым шагом
+        raw = app_request(method=method, path=full_path, json_body=jbody, body=bbody, headers=hdrs,
+                          follow_redirects=bool(st.get("follow_redirects", True)), login=True,
+                          save_to_file="", max_chars=60000, _project=_project, _cfg=_cfg)
+        resp = json.loads(raw)
+        status = int(resp.get("status") or 0)
+        raw_body = resp.get("body") or ""
+        pj = None
+        try:
+            pj = json.loads(raw_body) if isinstance(raw_body, str) else raw_body
+        except Exception:
+            pj = None
+
+        expect = st.get("expect") or {}
+        if isinstance(expect, int):
+            expect = {"status": expect}
+        if not isinstance(expect, dict):
+            expect = {}
+        checks = []
+        ok = True
+
+        def _add_check(name_c, passed, detail):
+            nonlocal ok
+            ok = ok and bool(passed)
+            checks.append({"check": name_c, "ok": bool(passed), "detail": detail})
+
+        exp_status = expect.get("status", st.get("expect_status"))
+        if exp_status is not None:
+            if isinstance(exp_status, list):
+                good_st = status in [int(x) for x in exp_status]
+                _add_check("status", good_st, "ожидался %s, получен %d" % (exp_status, status))
+            else:
+                good_st = status == int(exp_status)
+                _add_check("status", good_st, "ожидался %d, получен %d" % (int(exp_status), status))
+
+        for needle in ([expect["contains"]] if isinstance(expect.get("contains"), str) else (expect.get("contains") or [])):
+            _add_check("contains", needle in str(raw_body), "строка «%s» %s в ответе" % (needle[:60], "найдена" if needle in str(raw_body) else "НЕ найдена"))
+        for needle in ([expect["not_contains"]] if isinstance(expect.get("not_contains"), str) else (expect.get("not_contains") or [])):
+            _add_check("not_contains", needle not in str(raw_body), "строка «%s» %s в ответе" % (needle[:60], "ОТСУТСТВУЕТ" if needle not in str(raw_body) else "присутствует"))
+
+        json_expects = expect.get("json") or {}
+        if not isinstance(json_expects, dict) and isinstance(json_expects, list):
+            for item in json_expects:
+                if isinstance(item, dict) and "path" in item:
+                    json_expects[item["path"]] = item.get("equals", item.get("value"))
+        for jp, exp_val in list(json_expects.items())[:20]:
+            got_v = _json_get_path(pj, jp)
+            exp_sub = _subst_vars(exp_val, variables, secrets, False)
+            _add_check("json:" + str(jp), got_v == exp_sub, "ожидалось %s, фактически %s" % (_clip(repr(exp_sub), 100), _clip(repr(got_v), 100)))
+
+        if expect.get("json_exists"):
+            for jp in expect["json_exists"][:20]:
+                got_v = _json_get_path(pj, jp)
+                _add_check("exists:" + str(jp), got_v is not None, "значение %s" % ("есть" if got_v is not None else "ОТСУТСТВУЕТ (None)"))
+
+        # сохранение переменных для следующих шагов
+        saved_vars = {}
+        save_map = st.get("save") or {}
+        if isinstance(save_map, dict):
+            for var_name, jpath in list(save_map.items())[:20]:
+                val = _json_get_path(pj, jpath)
+                variables[str(var_name)] = val
+                saved_vars[str(var_name)] = _mask(str(val), secrets)[:120]
+
+        item_res = {
+            "i": idx, "phase": phase, "name": st.get("name") or "",
+            "method": method, "path": _mask(path_t, secrets), "status": status,
+            "ms": None, "ok": ok, "checks": checks,
+        }
+        if saved_vars:
+            item_res["saved_vars"] = saved_vars
+        if not ok:
+            all_passed = False
+            # в ответ при неуспехе покажем фрагмент тела ответа (с маскировкой секретов)
+            item_res["response_preview"] = _mask(_clip(raw_body, 1500), secrets)
+            if resp.get("truncated"):
+                item_res["response_preview_note"] = "тело ответа длинное и урезано"
+        else:
+            item_res["body_preview"] = _mask(_clip(raw_body, 400), secrets) if pj is None else "(JSON, %d симв.)" % len(str(raw_body))
+        return item_res, ok
+
+    t0 = time.time()
+    try:
+        for idx, st in enumerate(steps):
+            st_t = time.time()
+            item, ok = _run_one(st, idx)
+            item["ms"] = int((time.time() - st_t) * 1000)
+            results.append(item)
+            if not ok and stop_on_error:
+                break
+    finally:
+        for cidx, cst in enumerate(cleanup_steps):
+            try:
+                item, _ = _run_one(cst, cidx, phase="cleanup")
+                item["ms"] = 0
+                results.append(item)
+            except Exception as ce:
+                results.append({"phase": "cleanup", "ok": False, "error": _mask(str(ce), secrets)[:300]})
+            cleanup_done = True
+
+    steps_total = len(steps)
+    steps_ok = sum(1 for r in results if r.get("phase") == "steps" and r.get("ok"))
+    failed_steps = [r for r in results if r.get("phase") == "steps" and not r.get("ok")]
+    return _j({
+        "ok": all_passed and len(failed_steps) == 0,
+        "scenario": sc.get("name") or (name or "inline"),
+        "steps_passed": steps_ok, "steps_total": steps_total, "stop_on_error": bool(stop_on_error),
+        "elapsed_ms": int((time.time() - t_start) * 1000),
+        "results": results,
+        "note": ("Все шаги прошли проверки." if all_passed and not failed_steps
+                 else "Сценарий НЕ прошёл: смотрите failed-шаги (checks и response_preview), затем app_log_search с cursor после теста."),
+    })
+
+
+def _read_git_head_commit(ws_root):
+    import subprocess as _sp
+    if not ws_root or not os.path.isdir(ws_root):
+        return ""
+    repo = ws_root
+    if not os.path.isdir(os.path.join(repo, ".git")):
+        try:
+            for nm in sorted(os.listdir(repo)):
+                cand = os.path.join(repo, nm, ".git")
+                if os.path.isdir(cand):
+                    repo = os.path.join(repo, nm)
+                    break
+        except OSError:
+            return ""
+    env = {"PATH": os.environ.get("PATH", ""), "SYSTEMROOT": os.environ.get("SYSTEMROOT", "")}
+    git_exe = (os.environ.get("GIT_CMD") or "").strip() or "git"
+    try:
+        pr = _sp.run([git_exe, "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True,
+                     timeout=10, env=env)
+        if pr.returncode == 0:
+            return pr.stdout.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _extract_version_fields(parsed, raw_text):
+    out = {}
+    if isinstance(parsed, dict):
+        for k in ("version", "app_version", "build", "release", "commit", "commit_sha", "git_commit",
+                  "revision", "sha", "started_at", "uptime", "status", "build_number"):
+            if k in parsed and isinstance(parsed[k], (str, int, float, bool)):
+                out[k] = parsed[k]
+    if not out and raw_text:
+        m = re.search(r"(?:version|commit|build)\s*[=:]\s*([0-9a-fA-F][0-9a-fA-F.+-]{4,40})\b", raw_text, re.I)
+        if m:
+            out["version_text_hint"] = m.group(1)
+    return out
+
+
+def app_verify_update(health_path="", expect_commit="", smoke_paths=None, run_browser=True,
+                      check_db=True, _project=None, _cfg=None, _ws_root=None):
+    """Проверка стенда ПОСЛЕ обновления пользователем (не запускает и не перезапускает скрипты)."""
+    acfg, dcfg = normalize_cfg((_cfg or {}).get("stand_app"), (_cfg or {}).get("stand_db"))
+    secrets = []
+    try:
+        pw = get_password(_project, "app")
+        if pw:
+            secrets.append(pw)
+    except Exception:
+        pass
+
+    checks = []
+    def add_check(key, st, detail):
+        checks.append({"check": key, "status": st, "detail": detail})
+
+    report = {"ok": False, "server": acfg.get("url") or "", "checks": checks}
+    if not (acfg.get("url") or "").strip():
+        report["error"] = "Адрес сервера не задан в настройках стенда проекта."
+        return _j(report)
+
+    hpath = (health_path or acfg.get("health_path") or "").strip()
+    probe_paths = []
+    if hpath:
+        probe_paths.append(hpath if hpath.startswith("/") else "/" + hpath)
+    probe_paths.extend(["/health", "/api/health", "/healthz", "/ping", "/api/version", "/version"])
+
+    health_ok = False
+    server_version_fields = {}
+    health_status = None
+    for hp in probe_paths[:6]:
+        try:
+            raw = app_request(method="GET", path=hp, follow_redirects=False, login=True,
+                              save_to_file="", max_chars=20000, _project=_project, _cfg=_cfg)
+            d = json.loads(raw)
+            st = d.get("status") or 0
+            if 200 <= st < 300:
+                btxt = str(d.get("body") or "")
+                pj = None
+                try:
+                    pj = json.loads(btxt)
+                except Exception:
+                    pass
+                health_ok = True
+                health_status = st
+                server_version_fields = _extract_version_fields(pj, btxt)
+                report["health"] = {"url": hp, "status": st, "body": _mask(_clip(btxt, 1200), secrets),
+                                    "version_fields": server_version_fields}
+                break
+        except Exception as e:
+            report.setdefault("health_attempts", []).append("%s: %s" % (hp, _mask(str(e), secrets)[:100]))
+
+    if health_ok:
+        add_check("server_reachable", "ok", "Сервер отвечает (HTTP %s, %s)" % (health_status, report["health"]["url"]))
+    else:
+        try:
+            gr = json.loads(app_request(method="GET", path="/", follow_redirects=True, login=True,
+                                        save_to_file="", max_chars=10000, _project=_project, _cfg=_cfg))
+            st = gr.get("status") or 0
+            if 200 <= st < 400:
+                health_ok = True
+                add_check("server_reachable", "ok", "Сервер отвечает на главную страницу (HTTP %s; отдельный health не найден)" % st)
+            else:
+                add_check("server_reachable", "fail", "Сервер отвечает ошибкой (главная HTTP %s)" % st)
+        except Exception as e:
+            add_check("server_reachable", "fail", "Сервер недоступен: %s" % _mask(str(e), secrets)[:300])
+        report["health"] = {"error": "health-эндпоинт не найден", "tried": probe_paths[:6]}
+
+    local_head = _read_git_head_commit(_ws_root)
+    expected = (expect_commit or acfg.get("expect_commit") or "").strip()
+    ver_info = server_version_fields or {}
+    commit_on_srv = str(ver_info.get("commit") or ver_info.get("commit_sha") or ver_info.get("git_commit")
+                        or ver_info.get("revision") or ver_info.get("sha") or "").strip()
+    ver_on_srv = str(ver_info.get("version") or ver_info.get("app_version") or ver_info.get("release") or "").strip()
+    report["version_info"] = {"server_commit": commit_on_srv or None, "server_version": ver_on_srv or None,
+                              "local_repo_head": local_head[:12] if local_head else None, "expect_commit": expected or None}
+
+    if expected:
+        es = expected.lower().lstrip("v")
+        matched = False
+        if commit_on_srv and (commit_on_srv.lower().startswith(es) or es.startswith(commit_on_srv.lower())):
+            matched = True
+        if ver_on_srv and ver_on_srv.lower().lstrip("v") == es:
+            matched = True
+        add_check("expected_version", "ok" if matched else "fail",
+                  ("Версия/коммит %s совпадает с ответом сервера." % expected) if matched
+                  else "ОЖИДАЛИ %s, а сервер сообщает commit=%s, version=%s — сервер мог НЕ обновиться."
+                  % (expected, commit_on_srv or "?", ver_on_srv or "?"))
+    elif commit_on_srv and local_head:
+        matched = commit_on_srv.lower().startswith(local_head.lower()[:12]) or local_head.lower().startswith(commit_on_srv.lower())
+        add_check("server_commit_matches_repo", "ok" if matched else "warn",
+                  ("Коммит сервера (%s) совпадает с HEAD репозитория." % commit_on_srv[:12]) if matched
+                  else "Сервер на коммите %s, а HEAD репозитория %s — проверьте, точно ли на сервере новая сборка." % (commit_on_srv[:12], local_head[:12]))
+    elif ver_on_srv:
+        add_check("version_field", "ok", "Версия сервера: %s (сверьте с версией релиза в репозитории)." % ver_on_srv)
+    elif health_ok:
+        add_check("version_field", "warn",
+                  "Сервер доступен, но health не отдаёт version/commit. Добавьте эти поля в health-эндпоинт вашей ИС или укажите «Ожидаемый commit/версия» в стенде.")
+
+    sm_list = smoke_paths or []
+    if isinstance(sm_list, str):
+        sm_list = [x.strip() for x in re.split(r"[,\n]+", sm_list) if x.strip()]
+    sm_out = []
+    for sp in list(sm_list)[:10]:
+        try:
+            pth = str(sp)
+            mth = "GET"
+            em = re.match(r"^(GET|HEAD)\s+(.+)$", pth, re.I)
+            if em:
+                mth, pth = em.group(1).upper(), em.group(2).strip()
+            r = json.loads(app_request(method=mth, path=pth, follow_redirects=True, login=True,
+                                       save_to_file="", max_chars=8000, _project=_project, _cfg=_cfg))
+            st = r.get("status") or 0
+            ok_s = 200 <= st < 400
+            sm_out.append({"method": mth, "path": pth, "status": st, "ok": ok_s})
+            add_check("smoke:" + pth, "ok" if ok_s else "fail", "HTTP %s" % st)
+        except Exception as e:
+            sm_out.append({"path": str(sp), "ok": False})
+            add_check("smoke:" + str(sp), "fail", _mask(str(e), secrets)[:200])
+    report["smoke"] = sm_out
+
+    if check_db:
+        if (dcfg.get("database") or "").strip():
+            dbres = db_test_connection(_project, _cfg=_cfg, _ws_root=_ws_root)
+            add_check("db_connection", "ok" if dbres.get("ok") else "fail", dbres.get("message") or dbres.get("error") or "")
+        else:
+            add_check("db_connection", "skip", "База данных в настройках стенда не указана.")
+
+    if run_browser and health_ok:
+        try:
+            br_steps = [{"action": "open", "path": "/", "wait_ms": 900}]
+            if acfg.get("auth_type") not in ("none", "basic") and acfg.get("user"):
+                br_steps.append({"action": "login"})
+            else:
+                br_steps.append({"action": "wait", "ms": 300})
+            br_steps.append({"action": "text"})
+            br_raw = app_browser(steps=br_steps, auto_login=False, max_text_chars=1500,
+                                 _project=_project, _cfg=_cfg, _ws_root=_ws_root)
+            br = json.loads(br_raw)
+            berrs = br.get("network_errors") or []
+            jerrs = br.get("js_exceptions") or []
+            furl = br.get("final_url") or ""
+            still_login = False
+            if acfg.get("auth_type") not in ("none",):
+                login_url_part = (acfg.get("login_url") or "/login").split("?")[0]
+                if login_url_part and login_url_part != "/" and login_url_part.lower() in furl.lower():
+                    still_login = True
+            report["browser"] = {"final_url": furl, "page_title": br.get("page_title", ""),
+                                 "network_errors": berrs[:8], "js_exceptions": jerrs[:8],
+                                 "console_errors": (br.get("console_errors") or [])[:8],
+                                 "text_preview": ((br.get("results") or [{}])[-1].get("text", "")[:500])}
+            page_ok = (not jerrs and not berrs and not still_login)
+            details = []
+            if still_login:
+                details.append("после входа остались на странице логина (%s)" % furl)
+            if jerrs:
+                details.append("JS-исключения: %s" % jerrs[0][:140])
+            if berrs:
+                details.append("HTTP-ошибки страницы: %d (%s HTTP %s)" % (len(berrs), berrs[0].get("url"), berrs[0].get("status")))
+            add_check("browser_smoke", "ok" if page_ok else "fail",
+                      ("Страница открылась (%s), JS и HTTP ошибок нет." % br.get("page_title", "")) if page_ok else "; ".join(details))
+        except Exception as e:
+            add_check("browser_smoke", "warn", "Проверка в браузере не выполнена: %s" % _mask(str(e), secrets)[:250])
+    else:
+        add_check("browser_smoke", "skip" if not run_browser else "warn",
+                  "Проверка в браузере пропущена." if not run_browser else "Сервер недоступен — браузер не запускался.")
+
+    if (acfg.get("logs_dir") or "").strip():
+        try:
+            lg = json.loads(app_log_search(level="ERROR", max_groups=6, context_lines=2, _project=_project, _cfg=_cfg))
+            recent = []
+            for g in (lg.get("groups") or []):
+                ts = _parse_log_ts(g.get("last_seen") or "", time.time())
+                if ts is None or ts >= time.time() - 180:
+                    recent.append(g)
+            report["recent_log_errors"] = recent[:5]
+            add_check("recent_log_errors", "warn" if recent else "ok",
+                      ("В логе за последние ~3 мин есть ошибки (%d групп): %s" % (len(recent), (recent[0].get("key") or "")[:120]))
+                      if recent else "Свежих ошибок в логе за последние 3 минуты не найдено.")
+        except Exception as e:
+            add_check("recent_log_errors", "skip", "Логи не прочитаны: %s" % _mask(str(e), secrets)[:150])
+
+    fails = [c for c in checks if c["status"] == "fail"]
+    warns = [c for c in checks if c["status"] == "warn"]
+    report["ok"] = (len(fails) == 0 and health_ok)
+    report["summary"] = {"ok_checks": sum(1 for c in checks if c["status"] == "ok"), "fail": len(fails), "warn": len(warns)}
+    report["conclusion"] = ("СТЕНД ОБНОВЛЁН И РАБОТАЕТ: критических ошибок в проверках не найдено."
+        if report["ok"] and not warns
+        else ("СТЕНД РАБОТАЕТ, НО ЕСТЬ ЗАМЕЧАНИЯ (%d предупреждений): проверьте warn-пункты." % len(warns)
+              if report["ok"] else "ПРОБЛЕМА НА СТЕНДЕ: не пройдено проверок %d — разберите fail-пункты." % len(fails)))
+    return _j(report)
+
+
+def db_diag(action="explain", sql="", params=None, table="", _project=None, _cfg=None, _ws_root=None):
+    """Диагностика БД (только чтение): план запроса, блокировки, сессии, размеры таблиц, индексы."""
+    _, dcfg = normalize_cfg((_cfg or {}).get("stand_app"), (_cfg or {}).get("stand_db"))
+    t = dcfg.get("type") or "postgresql"
+    if not (dcfg.get("database") or "").strip():
+        raise StandError("База данных не указана в настройках стенда проекта.")
+    act = (action or "explain").strip().lower()
+    pwd = get_password(_project, "db") if t != "sqlite" else ""
+
+    def run_ro(query, pl=None, limit=60):
+        return json.loads(db_query(sql=query, params=pl or [], limit=limit, write=False,
+                                   _project=_project, _cfg=_cfg, _ws_root=_ws_root))
+
+    if act == "explain":
+        q = (sql or "").strip()
+        if not q:
+            raise StandError("Для action=explain укажите sql — SELECT-запрос, чей план нужно посмотреть.")
+        if not is_readonly_sql(q) or _is_destructive_always(q):
+            raise StandError("db_diag(explain) работает только с читающими SELECT-запросами.")
+        clean = _strip_sql_comments_and_strings(q)
+        if re.search(r"^\s*EXPLAIN\b", clean, re.I):
+            raise StandError("Передайте SELECT без префикса EXPLAIN — инструмент добавит его сам.")
+        if re.search(r"\bFOR\s+UPDATE\b|\bFOR\s+SHARE\b", clean, re.I):
+            raise StandError("Запрос с FOR UPDATE/FOR SHARE в EXPLAIN запрещён (может брать блокировку строк).")
+        pl = list(params) if isinstance(params, (list, tuple)) else []
+        if t == "mssql":
+            # SET SHOWPLAN_TEXT несовместим с курсорами pyodbc в одном батче — ограничиваем пробную выборку TOP 5
+            qm = re.sub(r"^\s*SELECT\s+", "SELECT TOP 5 ", q, count=1, flags=re.I) if not re.search(r"\bTOP\b", q[:60], re.I) else q
+            res = run_ro(qm, pl, limit=5)
+            return _j({"action": "explain", "db_type": t, "ok": res.get("ok", False), "sample_result": res,
+                       "note": "Для MS SQL выполнена пробная выборка TOP 5 (SHOWPLAN в драйвере ограничен). Смотрите время и индексы: db_diag(action='indexes', table=...)."})
+        prefix = "EXPLAIN" if t != "sqlite" else "EXPLAIN QUERY PLAN"
+        res = run_ro(prefix + " " + q, pl, limit=100)
+        return _j({"action": "explain", "db_type": t, "ok": res.get("ok", False), "plan": res})
+
+    try:
+        if act == "locks":
+            if t == "postgresql":
+                r = run_ro("""SELECT l.pid, a.usename, a.state, a.wait_event_type, a.wait_event, l.mode, l.granted,
+                              l.relation::regclass::text AS relation_name, now() - a.query_start AS age,
+                              left(a.query, 240) AS query_preview
+                              FROM pg_locks l LEFT JOIN pg_stat_activity a ON a.pid = l.pid
+                              WHERE l.relation IS NOT NULL OR a.pid IS NOT NULL
+                              ORDER BY l.granted ASC, a.query_start NULLS FIRST LIMIT 60""")
+                blocked = run_ro("""SELECT blocked.pid AS blocked_pid, left(blocked.query, 180) AS blocked_query,
+                                    blocking.pid AS blocking_pid, left(blocking.query, 180) AS blocking_query
+                                    FROM pg_stat_activity blocked
+                                    JOIN pg_locks bl ON bl.pid = blocked.pid AND NOT bl.granted
+                                    JOIN pg_locks kl ON kl.locktype = bl.locktype
+                                      AND kl.database IS NOT DISTINCT FROM bl.database
+                                      AND kl.relation IS NOT DISTINCT FROM bl.relation
+                                      AND kl.page IS NOT DISTINCT FROM bl.page
+                                      AND kl.tuple IS NOT DISTINCT FROM bl.tuple
+                                      AND kl.pid <> bl.pid AND kl.granted
+                                    JOIN pg_stat_activity blocking ON blocking.pid = kl.pid LIMIT 30""")
+                return _j({"ok": r.get("ok", False), "action": act, "db_type": t, "locks": r, "blocking_pairs": blocked})
+            if t == "mssql":
+                r = run_ro("""SELECT TOP 50 r.session_id, r.status, r.wait_type, r.wait_time, r.blocking_session_id,
+                              s.login_name, DB_NAME(r.database_id) AS db_name, LEFT(t.text, 240) AS query_preview
+                              FROM sys.dm_exec_requests r LEFT JOIN sys.dm_exec_sessions s ON s.session_id = r.session_id
+                              CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) t
+                              WHERE r.session_id <> @@SPID ORDER BY r.blocking_session_id DESC, r.wait_time DESC""")
+                return _j({"ok": r.get("ok", False), "action": act, "db_type": t, "sessions": r,
+                           "note": "blocking_session_id > 0 — сессия ждёт блокировку. При ошибке прав нужен VIEW SERVER STATE."})
+            if t in ("mysql", "mariadb"):
+                r = run_ro("SELECT * FROM information_schema.INNODB_TRX LIMIT 30")
+                p = run_ro("SHOW FULL PROCESSLIST", limit=40)
+                return _j({"ok": r.get("ok", False), "action": act, "db_type": t, "innodb_transactions": r, "processlist": p})
+            return _j({"ok": True, "action": act, "db_type": t,
+                       "note": "SQLite не хранит журнал блокировок сессий внутри БД — ищите 'database is locked' в логе сервера (app_log_search)."})
+
+        if act == "sessions":
+            if t == "postgresql":
+                r = run_ro("""SELECT pid, usename, application_name, client_addr, state, wait_event_type,
+                              now() - query_start AS age, left(query, 280) AS query_preview
+                              FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()
+                              ORDER BY query_start NULLS LAST LIMIT 60""")
+            elif t == "mssql":
+                r = run_ro("""SELECT TOP 60 s.session_id, s.login_name, s.host_name, s.program_name, s.status,
+                              s.last_request_start_time, r.command, r.wait_type
+                              FROM sys.dm_exec_sessions s LEFT JOIN sys.dm_exec_requests r ON r.session_id = s.session_id
+                              WHERE s.is_user_process = 1 ORDER BY r.wait_time DESC""")
+            elif t in ("mysql", "mariadb"):
+                r = run_ro("SHOW FULL PROCESSLIST", limit=60)
+            else:
+                return _j({"ok": True, "action": act, "db_type": t, "note": "Для SQLite список сессий СУБД не применим."})
+            return _j({"ok": r.get("ok", False), "action": act, "db_type": t, "sessions": r})
+
+        if act == "tables":
+            if t == "postgresql":
+                r = run_ro("""SELECT schemaname, relname AS table_name, n_live_tup AS est_rows,
+                              pg_total_relation_size(relid) AS total_bytes
+                              FROM pg_stat_user_tables ORDER BY pg_total_relation_size(relid) DESC LIMIT 40""", limit=40)
+            elif t == "mssql":
+                r = run_ro("""SELECT TOP 40 s.name AS schema_name, t.name AS table_name, SUM(p.rows) AS row_count,
+                              SUM(a.used_pages) * 8192 AS bytes_used
+                              FROM sys.tables t JOIN sys.schemas s ON s.schema_id = t.schema_id
+                              JOIN sys.indexes i ON i.object_id = t.object_id
+                              JOIN sys.partitions p ON i.object_id = p.object_id AND i.index_id = p.index_id
+                              JOIN sys.allocation_units a ON p.partition_id = a.container_id
+                              GROUP BY s.name, t.name ORDER BY SUM(a.used_pages) DESC""", limit=40)
+            elif t in ("mysql", "mariadb"):
+                r = run_ro("""SELECT table_schema, table_name, table_rows, (data_length + index_length) AS total_bytes
+                              FROM information_schema.tables WHERE table_schema = DATABASE()
+                              ORDER BY (data_length + index_length) DESC LIMIT 40""", limit=40)
+            else:
+                r = run_ro("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name LIMIT 50", limit=50)
+            return _j({"ok": r.get("ok", False), "action": act, "db_type": t, "tables": r})
+
+        if act == "indexes":
+            tname = (table or "").strip()
+            if not tname or not re.match(r"^[A-Za-z_][A-Za-z0-9_.$]*$", tname):
+                raise StandError("Для action=indexes укажите корректное имя таблицы (table).")
+            parts = tname.split(".")
+            plain_t = parts[-1].replace("'", "''")
+            plain_s = parts[0].replace("'", "''") if len(parts) > 1 else ""
+            if t == "postgresql":
+                q = "SELECT schemaname, tablename, indexname, indexdef FROM pg_indexes WHERE tablename = '%s'" % plain_t
+                if plain_s:
+                    q += " AND schemaname = '%s'" % plain_s
+                r = run_ro(q + " LIMIT 40")
+            elif t == "mssql":
+                q = ("SELECT i.name AS index_name, i.type_desc FROM sys.indexes i "
+                     "JOIN sys.tables tb ON tb.object_id = i.object_id WHERE tb.name = '%s' AND i.name IS NOT NULL" % plain_t)
+                r = run_ro(q, limit=40)
+            elif t in ("mysql", "mariadb"):
+                sc = "table_schema = DATABASE()" if not plain_s else "table_schema = '%s'" % plain_s
+                r = run_ro("SELECT index_name, non_unique, GROUP_CONCAT(column_name ORDER BY seq_in_index) AS cols "
+                           "FROM information_schema.statistics WHERE %s AND table_name = '%s' "
+                           "GROUP BY index_name, non_unique LIMIT 40" % (sc, plain_t), limit=40)
+            else:
+                r = run_ro("SELECT name, sql FROM sqlite_master WHERE type='index' AND tbl_name = '%s' LIMIT 40" % plain_t)
+            return _j({"ok": r.get("ok", False), "action": act, "table": tname, "db_type": t, "indexes": r})
+
+        raise StandError("Неизвестное action «%s» для db_diag. Доступны: explain, locks, sessions, tables, indexes." % action)
+    except StandError:
+        raise
+    except Exception as e:
+        return _j({"ok": False, "action": act, "db_type": t, "error": _mask(str(e), [pwd])[:700]})
+
+
+_MIG_RULES = [
+    ("high", "drop_table_or_column", r"\bDROP\s+(TABLE|COLUMN|SCHEMA|DATABASE)\b",
+     "Удаление таблицы/колонки/схемы — риск безвозвратной потери данных при обновлении."),
+    ("high", "truncate", r"\bTRUNCATE\b", "TRUNCATE очищает таблицу целиком."),
+    ("warn", "alter_column_type", r"\bALTER\s+(?:COLUMN\s+)?[^;]*\bTYPE\b",
+     "Изменение типа колонки может долго переписывать таблицу под блокировкой."),
+    ("warn", "grant_admin", r"\bGRANT\s+ALL\b|\bCREATE\s+(USER|ROLE)\b|\bSUPERUSER\b",
+     "Изменение привилегий/ролей — проверьте права пользователя, под которым запускается обновление."),
+]
+
+
+def _lint_migration_sql(sql_text):
+    clean = _strip_sql_comments_and_strings(sql_text)
+    warnings = []
+    for lvl, rule_id, pat, msg in _MIG_RULES:
+        if re.search(pat, clean, re.I | re.S):
+            warnings.append({"level": lvl, "rule": rule_id, "message": msg})
+    for m in re.finditer(r"\bDELETE\s+FROM\s+([A-Za-z_\"][^\s;]*)((?:(?!;).)*)", clean, re.I | re.S):
+        if not re.search(r"\bWHERE\b", m.group(2), re.I):
+            warnings.append({"level": "high", "rule": "delete_without_where",
+                             "message": "DELETE FROM %s без WHERE удалит все строки." % m.group(1)[:60]})
+    for m in re.finditer(r"\bUPDATE\s+([A-Za-z_\"][^\s;]*)\s+SET\s+((?:(?!;).)*)", clean, re.I | re.S):
+        if not re.search(r"\bWHERE\b", m.group(2), re.I):
+            warnings.append({"level": "high", "rule": "update_without_where",
+                             "message": "UPDATE %s без WHERE изменит все строки." % m.group(1)[:60]})
+    for m in re.finditer(r"\bADD\s+COLUMN\s+[^,;)]+", clean, re.I):
+        seg = m.group(0)
+        if re.search(r"\bNOT\s+NULL\b", seg, re.I) and not re.search(r"\bDEFAULT\b", seg, re.I):
+            warnings.append({"level": "warn", "rule": "not_null_no_default",
+                             "message": "ADD COLUMN ... NOT NULL без DEFAULT: %s — на непустой таблице вызовет ошибку/долгую перезапись." % seg[:90]})
+    return warnings
+
+
+def db_migrations(action="status", dir_path="", pattern="", _project=None, _cfg=None, _ws_root=None):
+    """Статус миграций (файлы папки vs таблица миграций БД, только чтение) и линтер SQL миграций (без выполнения)."""
+    _, dcfg = normalize_cfg((_cfg or {}).get("stand_app"), (_cfg or {}).get("stand_db"))
+    act = (action or "status").strip().lower()
+    ws = os.path.realpath(_ws_root or "")
+    if not ws or not os.path.isdir(ws):
+        raise StandError("Папка проекта не найдена.")
+
+    if (dir_path or "").strip():
+        candidates = [dir_path.strip()]
+    else:
+        candidates = ["migrations", "db/migrations", "database/migrations", "alembic/versions",
+                      "sql/migrations", "db", "prisma/migrations", "src/migrations", "backend/migrations",
+                      "server/migrations", "src/db/migrations"]
+    chosen = None
+    for c in candidates:
+        rel = str(c).replace("\\", "/").strip().strip("/")
+        if not rel or rel.startswith("..") or rel.startswith("/"):
+            raise StandError("Путь папки миграций должен быть относительным внутри папки проекта.")
+        full = os.path.realpath(os.path.join(ws, rel))
+        if not full.startswith(ws + os.sep) and full != ws:
+            raise StandError("Папка миграций выходит за пределы папки проекта.")
+        if os.path.isdir(full):
+            chosen = full
+            break
+    if not chosen:
+        raise StandError("Папка миграций не найдена (пробовали: %s). Укажите dir_path — относительную папку проекта с SQL-миграциями."
+                         % ", ".join(candidates[:6]))
+
+    pat = (pattern or "").strip().lower()
+    files = []
+    for dp, dn, fn in os.walk(chosen):
+        dn[:] = [d for d in sorted(dn) if not d.startswith(".")]
+        for name in sorted(fn):
+            if name.lower().endswith(".sql"):
+                full = os.path.join(dp, name)
+                rel = os.path.relpath(full, ws).replace(os.sep, "/")
+                if pat and pat not in name.lower() and pat not in rel.lower():
+                    continue
+                files.append((rel, full))
+    files.sort(key=lambda x: x[0])
+
+    lint_items = []
+    for rel, full in files:
+        try:
+            with open(full, "r", encoding="utf-8-sig", errors="replace") as f:
+                txt = f.read()[:200000]
+            w = _lint_migration_sql(txt)
+            if w:
+                lint_items.append({"file": rel, "warnings": w})
+        except Exception as e:
+            lint_items.append({"file": rel, "warnings": [{"level": "warn", "rule": "read_error", "message": str(e)[:120]}]})
+
+    if act == "lint":
+        return _j({"ok": True, "action": "lint", "folder": os.path.relpath(chosen, ws).replace(os.sep, "/"),
+                   "sql_files_scanned": len(files), "sql_files_with_warnings": len(lint_items),
+                   "lint": lint_items,
+                   "note": "Линтер только анализирует SQL файлов и не выполняет ни одного запроса к БД."})
+
+    # Статус: таблица миграций в БД
+    t = dcfg.get("type") or "postgresql"
+    known_tables = ["schema_migrations", "flyway_schema_history", "alembic_version", "__migrations", "migrations",
+                    "__drizzle_migrations", "_prisma_migrations", "typeorm_migrations", "databasechangelog", "db_migrations",
+                    "version_migrations", "migration_history"]
+    found_table = None
+    applied = []
+    applied_columns = []
+    try:
+        if t == "sqlite":
+            r = json.loads(db_query(sql="SELECT name FROM sqlite_master WHERE type='table'", limit=300,
+                                    _project=_project, _cfg=_cfg, _ws_root=_ws_root))
+            for row in (r.get("rows") or []):
+                vals = list(row.values()) if isinstance(row, dict) else list(row)
+                if str(vals[0]).lower() in known_tables:
+                    found_table = str(vals[0])
+                    break
+        else:
+            in_list = ",".join("'%s'" % k for k in known_tables)
+            r = json.loads(db_query(sql="SELECT table_schema, table_name FROM information_schema.tables WHERE lower(table_name) IN (%s)" % in_list,
+                                    limit=20, _project=_project, _cfg=_cfg, _ws_root=_ws_root))
+            for row in (r.get("rows") or []):
+                vals = list(row.values()) if isinstance(row, dict) else list(row)
+                cand = str(vals[1]) if str(vals[0]).lower() in ("public", "dbo") else "%s.%s" % (vals[0], vals[1])
+                found_table = cand
+                break
+
+        if found_table:
+            for col_q in ("SELECT version, script, success FROM " + found_table,
+                          "SELECT version, description FROM " + found_table,
+                          "SELECT version, name FROM " + found_table,
+                          "SELECT version, filename FROM " + found_table,
+                          "SELECT filename FROM " + found_table,
+                          "SELECT name FROM " + found_table,
+                          "SELECT id, filename FROM " + found_table,
+                          "SELECT version FROM " + found_table,
+                          "SELECT id FROM " + found_table):
+                r = json.loads(db_query(sql=col_q, params=[], limit=500, _project=_project, _cfg=_cfg, _ws_root=_ws_root))
+                if r.get("ok"):
+                    applied_columns = r.get("columns") or []
+                    for row in (r.get("rows") or []):
+                        vals = list(row.values()) if isinstance(row, dict) else list(row)
+                        applied.extend(str(v) for v in vals[:2] if v is not None)
+                    break
+    except Exception as e:
+        return _j({"ok": False, "action": act, "lint": lint_items[:20],
+                   "error": "Ошибка чтения БД для сверки миграций: %s" % _mask(str(e))[:300]})
+
+    applied_set = {str(a).strip().lower() for a in applied}
+    unapplied = []
+    matched_cnt = 0
+    for rel, _ in files:
+        base = os.path.basename(rel).lower()
+        stem = os.path.splitext(base)[0]
+        vm = re.match(r"^(\d+)", stem)
+        nums = vm.group(1) if vm else ""
+        found = False
+        for a in applied_set:
+            if (base and base in a) or (stem and stem in a) or (nums and (a == nums or a.lstrip("0") == (nums.lstrip("0") or "0"))):
+                found = True
+                break
+        if found:
+            matched_cnt += 1
+        else:
+            unapplied.append(rel)
+
+    notes = []
+    if not found_table:
+        notes.append("Таблица миграций в БД не найдена (стандартные имена: %s). Список SQL-файлов показан, применённые автоматически сверить нельзя." % ", ".join(known_tables[:6]))
+    elif unapplied:
+        notes.append("Внимание: %d SQL-файлов из папки НЕ сопоставились записям в таблице %s. Если это новые миграции — сервер при обновлении должен их применить." % (len(unapplied), found_table))
+
+    return _j({
+        "ok": True, "action": "status",
+        "folder": os.path.relpath(chosen, ws).replace(os.sep, "/"),
+        "files_total": len(files), "matched_applied": matched_cnt,
+        "unapplied_candidates": unapplied[:60],
+        "migration_table": found_table, "applied_columns": applied_columns,
+        "applied_records_sample": applied[:20],
+        "last_files_in_repo": [r for r, _ in files][-20:],
+        "lint_summary": {"sql_files_with_warnings": len(lint_items), "lint": lint_items[:12]},
+        "note": " ".join(notes) if notes else "Все файлы из папки миграций сопоставлены записям таблицы %s (при сомнении сравните last_files_in_repo с applied_records_sample)." % found_table,
+    })

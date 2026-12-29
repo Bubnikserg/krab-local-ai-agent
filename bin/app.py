@@ -240,6 +240,7 @@ class SettingsSaveRequest(BaseModel):
     git_user: str = ""   # логин Gitea/GitHub; пусто — не менять
     git_pass: str = ""   # пароль/токен; пусто — не менять (сохраняется зашифрованным)
     bsl_cmd: str = ""    # путь к bsl-language-server.exe; пусто — не менять
+    node_cmd: str | None = None  # путь к node.exe; None — не менять, строка (в т.ч. пустая) — сохранить/очистить
 
 
 def _update_env_file(updates):
@@ -279,6 +280,7 @@ def get_settings():
         "git_user": (os.getenv("GIT_USER", "") or "").strip(),
         "has_git_pass": bool((os.getenv("GIT_PASS", "") or "").strip()),
         "bsl_cmd": (os.getenv("BSL_LS_CMD", "") or "").strip(),
+        "node_cmd": (os.getenv("NODE_CMD", "") or "").strip(),
         "lan_exposed": lan_exposed(),
         "bind_host": _bind_host(),
     }
@@ -345,6 +347,10 @@ def save_settings(req: SettingsSaveRequest):
         if req.bsl_cmd.strip():
             updates["BSL_LS_CMD"] = req.bsl_cmd.strip()
             apply_env["BSL_LS_CMD"] = req.bsl_cmd.strip()
+        if req.node_cmd is not None:
+            npath = req.node_cmd.strip().strip('"')
+            updates["NODE_CMD"] = npath
+            apply_env["NODE_CMD"] = npath
         # порт при первом сохранении записывается в .env, чтобы его было видно и можно было поменять
         env_path = BASE_DIR / ".env"
         env_text = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
@@ -1450,6 +1456,8 @@ def _system_prompt(base_ws, project, onec=False, rules_text="", stand=False):
     extra_sections = ""
     if onec:
         extra_sections += ONEC_RULES_SECTION
+    if project:
+        extra_sections += DEV_WORKFLOW_SECTION
     if stand and project:
         extra_sections += _stand_prompt_section(project)
     if rules_text:
@@ -1531,11 +1539,34 @@ def _read_rules_md(project, max_chars=8000):
         return ""
 
 
+# Блок эффективной разработки клиент-серверных систем (добавляется при работе с проектом)
+DEV_WORKFLOW_SECTION = """
+- Эффективная работа с кодом (экономь токены и не читай большие файлы постранично):
+  - Карта файла (.py, .js, .ts, .vue): code_outline(path). Прочитать одну функцию или метод:
+    code_outline(path, symbol="ИмяФункции") или symbol="Класс.Метод". Не гоняй run_python_snippet для поиска и чтения кода.
+  - Поиск по коду: search_in_files(query, include="*.py,*.js", context_lines=3, regex=true при регулярке) —
+    так ты сразу увидишь соседние строки и найдёшь все места вызова API или функции. При has_more=true продолжай с cursor=next_cursor.
+  - Точечные правки: edit_file(filepath, old_text=..., new_text=...) или списком replacements=[{old, new}, ...].
+    В old_text всегда включай соседние уникальные строки/отступы, чтобы фрагмент встречался ровно 1 раз.
+    Не перезаписывай огромный файл целиком через write_text_file без необходимости (write_text_file — для новых файлов).
+  - После правок кода вызывай syntax_check(paths=[...]): проверяет Python через AST и JS через node --check
+    (путь к node.exe задаётся в общих настройках КРАБа; если он не задан и JS не проверен — предупреди пользователя).
+- Безопасная публикация в git:
+  - Перед коммитом проверяй release_preflight — он ищет секреты в изменениях, мусор и ошибки синтаксиса.
+  - Коммить ТОЛЬКО нужные файлы: git_commit(message=..., files=[...]) — не коммить чужие незаконченные изменения из рабочей копии.
+  - История изменений: git_show(commit=..., file_path=...) и git_blame(file_path, start_line, end_line) помогают найти коммит-виновник регрессии.
+  - Выполняй git_commit/git_push ТОЛЬКО когда пользователь явно попросил закоммитить/опубликовать (не пушь сам без команды).
+"""
+
+
 # Блок инструментов стенда (сервер и БД проекта). Формируется по настройкам проекта без секретов.
 STAND_RULES_SECTION = """
 - Тестовый стенд проекта («Стенд: сервер и БД»): доступны серверные инструменты проверки работающей системы:
   app_request (HTTP-запросы к серверу), app_browser (страница в настоящем браузере — JS, клики, формы, скриншоты),
-  db_query и db_schema (база данных проекта) и app_server_log (логи сервера).
+  db_query и db_schema (база данных проекта) и app_server_log (логи сервера), а также новые диагностические:
+  app_log_search (поиск ошибок по логам с группировкой и курсором), app_api_map (карта API из OpenAPI),
+  app_api_test (сценарии API), app_verify_update (проверка после обновления), db_diag (планы запросов и блокировки БД),
+  db_migrations (проверка миграций без их применения).
   Это НЕ интернет: они работают с адресом и БД, которые пользователь указал в настройках проекта, поэтому галочка
   «Доступ в интернет» им не нужна. Другие адреса в интернете они не открывают.
 """
@@ -1568,7 +1599,9 @@ def _stand_prompt_section(project):
         lines.append(
             "- Цикл проверки исправлений: пользователь сам обновляет сервер (git → скрипт обновления от администратора). "
             "ПОСЛЕ того как пользователь напишет, что обновление выполнено, проверьте результат на стенде сами: "
-            "вызовите app_request или app_browser по сценарию, при ошибке посмотрите app_server_log и db_query, "
+            "сначала вызовите app_verify_update (проверит доступность, версию/commit против HEAD репозитория, БД и страницу), "
+            "затем проверьте нужный сценарий через app_browser (шаги checkpoint → действия → network → console_errors) или app_api_test, "
+            "при ошибке посмотрите app_log_search (с level='ERROR' или cursor из checkpoint-чтения) и db_query, "
             "и сообщите пользователю, что работает, что нет и куда посмотреть. Никогда не утверждайте, что исправление "
             "проверено, если вы его не вызывали после обновления.\n"
             "- Безопасность данных: старайтесь проверять на тестовых записях и убирать за собой (или использовать "
@@ -1636,7 +1669,7 @@ def execute_tool(name, arguments_json, project="", full_autonomy=False, web_acce
     if name in STAND_TOOL_NAMES_SERVER:
         try:
             import stand as _stand_mod
-            need_autonomy = _stand_mod.tool_requires_autonomy(name, args)
+            need_autonomy = _stand_mod.tool_requires_autonomy(name, args, ws_root=_st_ws_root)
         except Exception as e:
             need_autonomy = True
     if need_autonomy and not full_autonomy:
@@ -3180,6 +3213,8 @@ def _load_project_settings(name):
             "stand_enabled": bool(data.get("stand_enabled", False)),
             "stand_app": data.get("stand_app") if isinstance(data.get("stand_app"), dict) else {},
             "stand_db": data.get("stand_db") if isinstance(data.get("stand_db"), dict) else {},
+            "git_protected_branches": data.get("git_protected_branches", ""),
+            "git_allow_protected_push": bool(data.get("git_allow_protected_push", False)),
         }
     except Exception:
         return {"model": "", "temperature": 0.4, "full_autonomy": False,
@@ -3221,6 +3256,8 @@ def save_project_settings(req: SettingsRequest):
             "stand_enabled": _load_project_settings(name).get("stand_enabled", False),
             "stand_app": _load_project_settings(name).get("stand_app", {}),
             "stand_db": _load_project_settings(name).get("stand_db", {}),
+            "git_protected_branches": _load_project_settings(name).get("git_protected_branches", ""),
+            "git_allow_protected_push": _load_project_settings(name).get("git_allow_protected_push", False),
         }
         with open(_settings_file(name), "w", encoding="utf-8") as f:
             json.dump(settings, f, ensure_ascii=False, indent=2)
@@ -3234,6 +3271,8 @@ def save_project_settings(req: SettingsRequest):
 class GitRepoRequest(BaseModel):
     name: str
     git_repo: str = ""  # адрес репозитория; пустая строка — проект без репозитория
+    protected_branches: str | None = None     # через запятую; None — не менять, "" — очистить
+    allow_protected_push: bool | None = None  # None — не менять
 
 
 @app.get("/api/projects/git")
@@ -3243,7 +3282,12 @@ def get_project_git(name: str = ""):
     if err:
         return err
     st = _load_project_settings(info[0])
+    pb = st.get("git_protected_branches") or ""
+    if isinstance(pb, list):
+        pb = ", ".join(str(x) for x in pb if x)
     return {"ok": True, "name": info[0], "git_repo": st.get("git_repo", ""),
+            "protected_branches": str(pb or ""),
+            "allow_protected_push": bool(st.get("git_allow_protected_push", False)),
             "onec": bool(st.get("onec")), "stand_enabled": bool(st.get("stand_enabled"))}
 
 
@@ -3260,10 +3304,23 @@ def save_project_git(req: GitRepoRequest):
     try:
         st = _load_project_settings(checked)
         st["git_repo"] = url
+        if req.protected_branches is not None:
+            raw_pb = str(req.protected_branches or "").strip()
+            names = [x.strip() for x in re.split(r"[,;\s]+", raw_pb) if x.strip()]
+            for bn in names:
+                if not re.match(r"^[A-Za-z0-9_./\-]{1,80}$", bn) or ".." in bn:
+                    return JSONResponse(status_code=400, content={"ok": False, "error": "Некорректное имя ветки в списке защищённых: %s" % bn})
+            st["git_protected_branches"] = ", ".join(dict.fromkeys(names))
+        if req.allow_protected_push is not None:
+            st["git_allow_protected_push"] = bool(req.allow_protected_push)
         with open(_settings_file(checked), "w", encoding="utf-8") as f:
             json.dump(st, f, ensure_ascii=False, indent=2)
         log.info("git-репозиторий проекта %s: %s", checked, url or "(очищен)")
-        return {"ok": True, "git_repo": url}
+        pb_out = st.get("git_protected_branches") or ""
+        if isinstance(pb_out, list):
+            pb_out = ", ".join(str(x) for x in pb_out)
+        return {"ok": True, "git_repo": url, "protected_branches": str(pb_out),
+                "allow_protected_push": bool(st.get("git_allow_protected_push", False))}
     except Exception as e:
         log.exception("ошибка сохранения git-репозитория проекта %r", checked)
         return JSONResponse(status_code=500, content={"ok": False, "error": str(e)[:300]})

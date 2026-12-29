@@ -642,6 +642,15 @@ details.reason .reason-body {
     </div>
     <label class="fld">Адрес репозитория</label>
     <input type="text" id="git-repo-input" placeholder="http://192.168.1.10:3000/myteam/mysystem.git" spellcheck="false" autocomplete="off">
+    <label class="fld" style="margin-top:10px;">Защищённые ветки (через запятую — прямой пуш модели в них запрещён)</label>
+    <input type="text" id="git-repo-protected" placeholder="например: main, master" spellcheck="false" autocomplete="off">
+    <label style="font-size:12px; display:flex; gap:6px; align-items:center; margin-top:6px; cursor:pointer;">
+      <input type="checkbox" id="git-repo-allow-push"> Разрешить модели прямой пуш в защищённые ветки
+    </label>
+    <div style="font-size:11.5px; color:var(--muted); margin-top:4px;">
+      Если список защищённых веток задан и галочка не стоит — модель пушит в ветку изменений (fix/...), а в основную ветку пушите вы сами.
+      Инструмент release_preflight предупредит, если коммит готовится в защищённой ветке.
+    </div>
     <div id="git-repo-error" style="color:var(--danger); font-size:12px; min-height:16px; margin:6px 0;"></div>
     <div style="display:flex; gap:10px; margin-top:8px; flex-wrap:wrap;">
       <button class="btn primary" id="git-repo-save" style="width:auto; padding:9px 16px;">Сохранить</button>
@@ -709,6 +718,25 @@ details.reason .reason-body {
           <label style="font-size:12px; display:flex; gap:5px; align-items:center; cursor:pointer;">
             <input type="checkbox" id="st-ignore-ssl"> без SSL
           </label>
+        </div>
+      </div>
+      <div class="st-row" style="margin-top:6px;">
+        <div>
+          <label class="fld">Health / версия эндпоинт (для app_verify_update)</label>
+          <input type="text" id="st-health-path" placeholder="/health или /api/version" spellcheck="false" autocomplete="off">
+        </div>
+        <div>
+          <label class="fld">Путь OpenAPI / Swagger (для app_api_map)</label>
+          <input type="text" id="st-openapi-path" placeholder="/openapi.json" spellcheck="false" autocomplete="off">
+        </div>
+      </div>
+      <div class="st-row">
+        <div>
+          <label class="fld">Ожидаемый commit или версия после обновления (необязательно)</label>
+          <input type="text" id="st-expect-commit" placeholder="например a1b2c3d или 2.14.0" spellcheck="false" autocomplete="off">
+        </div>
+        <div style="font-size:11.5px; color:var(--muted); align-self:end; line-height:1.35;">
+          Для сверки «на сервере точно новый код» лучше добавьте в health вашей ИС поля <code>version</code> и <code>commit</code> — иначе модель проверит только доступность, но не коммит.
         </div>
       </div>
       <details style="margin-top:6px; font-size:12px; color:var(--muted);">
@@ -865,6 +893,12 @@ details.reason .reason-body {
         Скачайте <code>bsl-language-server_win.zip</code> с 1c-syntax.github.io/bsl-language-server, распакуйте
         и укажите здесь путь к <code>bsl-language-server.exe</code>. Используется проектами с галочкой «Проект 1С».
       </div>
+      <label class="fld" style="margin-top:10px;">Путь к node.exe (проверка JS через node --check в syntax_check)</label>
+      <input type="text" id="set-node-cmd" placeholder="например: C:\Program Files\nodejs\node.exe (пусто — искать node в PATH)" spellcheck="false" autocomplete="off">
+      <div style="font-size:11.5px; color:var(--muted); margin-top:2px;">
+        Используется инструментом <code>syntax_check</code> для проверки синтаксиса JavaScript (в т.ч. inline-скриптов HTML) без выполнения кода.
+        Установленный Node.js в PATH находится сам; для портативного Node укажите полный путь к <code>node.exe</code>.
+      </div>
       <div id="settings-error" style="color:var(--danger); font-size:12px; min-height:16px; margin:6px 0;"></div>
       <button class="btn primary" id="settings-save">Сохранить и перезапустить</button>
       <button class="btn" id="net-check" style="width:auto; padding:8px 14px; margin-top:6px;">Проверить связь с Selectel</button>
@@ -892,9 +926,15 @@ const GROUP_A = [
   {name: "read_email", desc: "чтение писем .eml и .msg"},
   {name: "git_status", desc: "состояние git-репозитория"},
   {name: "git_diff", desc: "различия между версиями файлов"},
-  {name: "git_log", desc: "история коммитов"}
+  {name: "git_log", desc: "история коммитов"},
+  {name: "git_show", desc: "просмотр коммита или файла в коммите"},
+  {name: "git_blame", desc: "кто и каким коммитом менял строки"},
+  {name: "code_outline", desc: "карта функций/классов и чтение одного символа"},
+  {name: "syntax_check", desc: "проверка синтаксиса кода без запуска"},
+  {name: "release_preflight", desc: "проверка готовности к коммиту/пушу"}
 ];
 const GROUP_B = [
+  {name: "edit_file", desc: "точечная правка файла (old → new) с diff"},
   {name: "write_text_file", desc: "создание текстовых файлов"},
   {name: "create_docx", desc: "создание Word-документов"},
   {name: "create_or_update_xlsx", desc: "создание Excel-таблиц"},
@@ -911,8 +951,14 @@ const GROUP_B = [
 const GROUP_STAND = [
   {name: "app_request", desc: "HTTP-запросы к тестовому серверу проекта"},
   {name: "app_browser", desc: "страница сервера в браузере (клики, формы, скриншоты)"},
+  {name: "app_log_search", desc: "поиск и группировка ошибок в логах сервера"},
+  {name: "app_api_map", desc: "карта API сервера (OpenAPI и маршруты)"},
+  {name: "app_api_test", desc: "сценарии API-проверок бизнес-логики"},
+  {name: "app_verify_update", desc: "проверка стенда после вашего обновления"},
   {name: "db_query", desc: "SQL-запросы к БД стенда"},
   {name: "db_schema", desc: "структура таблиц БД стенда"},
+  {name: "db_diag", desc: "диагностика БД: планы запросов, блокировки, индексы"},
+  {name: "db_migrations", desc: "проверка миграций БД без применения"},
   {name: "app_server_log", desc: "логи сервера проекта"}
 ];
 const GROUP_W = [
@@ -1288,7 +1334,13 @@ function toolTitle(name, argsJson) {
   };
   switch (name) {
     case "list_workspace_files": return ["Просмотр файлов", a.subpath ? val(a.subpath, 60) : ""];
-    case "search_in_files": return ["Поиск", "\u00ab" + val(a.query, 50) + "\u00bb"];
+    case "search_in_files": return ["Поиск", "\u00ab" + val(a.query, 50) + "\u00bb" + (a.path ? " в " + val(a.path, 30) : "")];
+    case "edit_file": return [a.dry_run ? "Пробная правка файла" : "Точечная правка", val(a.filepath, 55)];
+    case "code_outline": return ["Карта кода", val(a.path, 45) + (a.symbol ? " \u00b7 " + val(a.symbol, 30) : "")];
+    case "syntax_check": return ["Проверка синтаксиса", Array.isArray(a.paths) ? a.paths.length + " файл(ов)" : val(a.paths, 50)];
+    case "release_preflight": return ["Проверка перед публикацией", ""];
+    case "git_show": return ["Просмотр коммита", val(a.commit || "HEAD", 20) + (a.file_path ? " \u00b7 " + val(a.file_path, 40) : "")];
+    case "git_blame": return ["История строк (blame)", val(a.file_path, 50)];
     case "read_text_file": return ["Чтение файла", val(a.filepath, 60)];
     case "read_docx": return ["Чтение Word", val(a.filepath, 60)];
     case "read_xlsx": return ["Чтение Excel", val(a.filepath, 60) + (a.sheet_name ? " \u00b7 лист " + val(a.sheet_name, 20) : "")];
@@ -2077,12 +2129,12 @@ function renderTools() {
     s.onec, "нужна галочка «Проект 1С» и подключённый BSL LS (настройки)"));
   if (s.project) {
     GROUP_STAND.forEach(t => {
-      const needsAuto = (t.name === "app_request") ? s.fullAutonomy : (s.fullAutonomy ? false : undefined);
       ul.appendChild(toolLi(t, s.standEnabled,
         "нужна галочка «Стенд: сервер и БД» в меню шестерёнки проекта",
-        t.name === "app_request" ? (s.fullAutonomy ? "GET/чтение сейчас" : "POST/PUT/DEL — только в полной автономности")
-        : t.name === "db_query" ? (s.fullAutonomy ? "SELECT" : "только SELECT")
-        : undefined));
+        t.name === "app_request" ? (s.fullAutonomy ? "любые методы (сейчас включена автономность)" : "GET/чтение (POST/PUT/DELETE — в автономности)")
+        : t.name === "db_query" ? (s.fullAutonomy ? "SQL (write=true — изменения)" : "только SELECT")
+        : t.name === "app_api_test" ? (s.fullAutonomy ? "сценарии API" : "сценарии read_only=true (GET)")
+        : t.name === "app_browser" ? (s.fullAutonomy ? "все шаги браузера" : "только чтение страницы") : undefined));
     });
   }
 }
@@ -2322,10 +2374,16 @@ async function deleteProject(name) {
     $("git-repo-project").textContent = "«" + name + "»";
     $("git-repo-error").textContent = "";
     $("git-repo-input").value = "";
+    $("git-repo-protected").value = "";
+    $("git-repo-allow-push").checked = false;
     $("git-repo-overlay").style.display = "flex";
     setTimeout(() => $("git-repo-input").focus(), 30);
     fetch("/api/projects/git?name=" + encodeURIComponent(name)).then(r => r.json()).then(d => {
-      if (d.ok && repoTarget === name) $("git-repo-input").value = d.git_repo || "";
+      if (d.ok && repoTarget === name) {
+        $("git-repo-input").value = d.git_repo || "";
+        $("git-repo-protected").value = d.protected_branches || "";
+        $("git-repo-allow-push").checked = !!d.allow_protected_push;
+      }
     }).catch(() => {});
   };
   async function saveRepo(val) {
@@ -2333,7 +2391,9 @@ async function deleteProject(name) {
     try {
       const res = await fetch("/api/projects/git", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: repoTarget, git_repo: val })
+        body: JSON.stringify({ name: repoTarget, git_repo: val,
+        protected_branches: $("git-repo-protected").value.trim(),
+        allow_protected_push: $("git-repo-allow-push").checked })
       });
       const d = await res.json();
       if (!d.ok) { $("git-repo-error").textContent = d.error || ("HTTP " + res.status); return; }
@@ -2402,6 +2462,9 @@ async function deleteProject(name) {
     $("st-user-field").value = a.user_field || "username";
     $("st-pass-field").value = a.pass_field || "password";
     $("st-logs-dir").value = a.logs_dir || "";
+    $("st-health-path").value = a.health_path || "";
+    $("st-openapi-path").value = a.openapi_path || "/openapi.json";
+    $("st-expect-commit").value = a.expect_commit || "";
     $("st-ignore-ssl").checked = !!a.ignore_ssl;
     $("st-user-sel").value = a.user_sel || "";
     $("st-pass-sel").value = a.pass_sel || "";
@@ -2436,7 +2499,10 @@ async function deleteProject(name) {
         pass_sel: $("st-pass-sel").value.trim(),
         submit_sel: $("st-submit-sel").value.trim(),
         ignore_ssl: $("st-ignore-ssl").checked,
-        logs_dir: $("st-logs-dir").value.trim()
+        logs_dir: $("st-logs-dir").value.trim(),
+        health_path: $("st-health-path").value.trim(),
+        openapi_path: $("st-openapi-path").value.trim(),
+        expect_commit: $("st-expect-commit").value.trim()
       },
       stand_db: {
         type: t,
@@ -2743,6 +2809,7 @@ function openSettingsModal() {
     $("set-git-pass").value = "";   // пусто = не менять сохранённый пароль/токен
     $("badge-git").style.display = d.has_git_pass ? "" : "none";
     $("set-bsl-cmd").value = d.bsl_cmd || "";
+    $("set-node-cmd").value = d.node_cmd || "";
     syncProxyFields();
   }).catch(() => {});
   $("settings-overlay").style.display = "flex";
@@ -2783,7 +2850,8 @@ $("settings-save").onclick = async () => {
     git_cmd: $("set-git-cmd").value.trim(),
     git_user: $("set-git-user").value.trim(),
     git_pass: $("set-git-pass").value,
-    bsl_cmd: $("set-bsl-cmd").value.trim()
+    bsl_cmd: $("set-bsl-cmd").value.trim(),
+    node_cmd: $("set-node-cmd").value.trim()
   };
   const btn = $("settings-save");
   btn.disabled = true;

@@ -206,45 +206,217 @@ def _read_xls(path, sheet_name, max_rows, _project):
     return _j({"file": _display(path, _project), "sheets": sheets, "data": out})
 
 
-def search_in_files(query, extension="", _project=None):
-    """Полнотекстовый поиск подстроки по текстовым, Word, Excel и PDF файлам."""
+import fnmatch
+import difflib
+
+
+DEFAULT_CODE_EXCLUDE = ("node_modules", "dist", "build", ".git", "__pycache__", ".venv",
+                        "venv", ".next", ".cache", ".tox", ".idea", ".vs")
+
+
+def _parse_globs(spec, defaults=()):
+    if not spec:
+        return list(defaults)
+    if isinstance(spec, (list, tuple)):
+        items = [str(x).strip().lower() for x in spec if str(x).strip()]
+    else:
+        items = [x.strip().lower() for x in re.split(r"[,;\s]+", str(spec)) if x.strip()]
+    return [x if (x.startswith("*.") or "*" in x or "/" in x) else ("*." + x if "." not in x else x)
+            for x in items]
+
+
+def _match_mask(rel_posix, name, masks):
+    if not masks:
+        return False
+    rel_l = rel_posix.lower()
+    for m in masks:
+        m = m.replace("\\", "/")
+        if fnmatch.fnmatch(name.lower(), m) or fnmatch.fnmatch(rel_l, m) or m in rel_l and "/" not in m and not m.startswith("*"):
+            return True
+    return False
+
+
+def _read_code_lines(full):
+    with open(full, "rb") as f:
+        raw = f.read(4 * 1024 * 1024 + 1)
+    truncated_file = len(raw) > 4 * 1024 * 1024
+    raw = raw[:4 * 1024 * 1024]
+    if b"\x00" in raw[:8192]:
+        return None, False
+    text = None
+    for enc in ("utf-8-sig", "utf-8", "cp1251"):
+        try:
+            text = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        text = raw.decode("utf-8", errors="replace")
+    return text.splitlines(), truncated_file
+
+
+def search_in_files(query, extension="", path="", regex=False, case_sensitive=False,
+                    include="", exclude="", context_lines=0, max_matches=80,
+                    cursor=0, _project=None):
+    """Полнотекстовый поиск: по умолчанию подстрока без учёта регистра по текстам/документам;
+    с regex=True, include или path работает поиск по коду с масками и контекстом строк."""
     if not (query or "").strip():
         raise ToolError("Пустой поисковый запрос.")
-    needle = query.lower()
+    ws = _workspace(_project)
+    sub = (path or "").strip()
+    root_dir = ws
+    if sub:
+        root_dir = os.path.realpath(os.path.join(ws, sub.replace("\\", "/")))
+        if not (root_dir == ws or root_dir.startswith(ws + os.sep)) or not os.path.isdir(root_dir):
+            raise ToolError("Папка поиска вне рабочей папки или не существует: %s" % sub)
+    code_mode = bool(regex or (include or "").strip() or sub or context_lines)
     ext_filter = ("." + extension.lower().lstrip(".")) if (extension or "").strip() else ""
+    inc_masks = _parse_globs(include)
+    exc_masks = _parse_globs(exclude, DEFAULT_CODE_EXCLUDE if code_mode else ())
+    ctx = max(0, min(5, int(context_lines or 0)))
+    limit = max(1, min(300, int(max_matches or 80)))
+    skip = max(0, int(cursor or 0))
+
+    try:
+        rx = re.compile(query if regex else re.escape(query),
+                        0 if case_sensitive else re.I)
+    except re.error as e:
+        raise ToolError("Ошибка регулярного выражения: %s" % e)
+
     results = []
-    total_matches = 0
-    for dirpath, dirnames, filenames in os.walk(_workspace(_project)):
-        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+    total = 0
+    returned = 0
+    stop = False
+    for dirpath, dirnames, filenames in os.walk(root_dir):
+        kept_dirs = []
+        for d in dirnames:
+            if d.startswith(".") and d != ".github":
+                continue
+            if code_mode and any(fnmatch.fnmatch(d.lower(), m) for m in exc_masks):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = sorted(kept_dirs)
         for name in sorted(filenames):
             if name.startswith("~$") or name.startswith("."):
                 continue
             full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, ws).replace(os.sep, "/")
             ext = os.path.splitext(name)[1].lower()
             if ext_filter and ext != ext_filter:
                 continue
-            try:
-                if ext in TEXT_EXTS:
-                    hits = _search_text(full, needle)
-                elif ext == ".docx":
-                    hits = _search_docx(full, needle)
-                elif ext in (".xlsx", ".xlsm"):
-                    hits = _search_xlsx(full, needle)
-                elif ext == ".pdf":
-                    hits = _search_pdf(full, needle)
-                else:
-                    hits = []
-            except Exception as e:
-                hits = [{"error": "не удалось прочитать: %s" % e}]
-            if hits:
-                results.append({"file": _display(full, _project), "matches": hits})
-                total_matches += len(hits)
-            if total_matches >= 80:
+            if _match_mask(rel, name, exc_masks):
+                continue
+            if code_mode:
+                if inc_masks and not _match_mask(rel, name, inc_masks):
+                    continue
+                if ext in (".docx", ".xlsx", ".xls", ".pdf", ".pptx", ".png", ".jpg", ".zip", ".exe"):
+                    continue
+                lines, trunc_f = _read_code_lines(full)
+                if lines is None:
+                    continue
+                hits = []
+                for ln_idx, line in enumerate(lines):
+                    if rx.search(line):
+                        total += 1
+                        if total <= skip:
+                            continue
+                        if returned < limit:
+                            item = {"line": ln_idx + 1, "text": line.strip()[:300]}
+                            if ctx:
+                                lo = max(0, ln_idx - ctx)
+                                hi = min(len(lines), ln_idx + ctx + 1)
+                                item["context"] = ["%d: %s" % (j + 1, lines[j][:200])
+                                                   for j in range(lo, hi)]
+                            hits.append(item)
+                            returned += 1
+                if hits:
+                    r = {"file": rel, "matches": hits}
+                    if trunc_f:
+                        r["file_truncated"] = "показаны первые 4 МБ файла"
+                    results.append(r)
+            else:
+                try:
+                    if ext in TEXT_EXTS or ext in (".js", ".ts", ".css", ".sql", ".vue"):
+                        if ctx:
+                            lines, _ = _read_code_lines(full) or ([], False)
+                            lines = lines or []
+                            hits = []
+                            for ln_idx, line in enumerate(lines):
+                                if rx.search(line):
+                                    item = {"line": ln_idx + 1, "text": line.strip()[:300]}
+                                    if ctx:
+                                        lo, hi = max(0, ln_idx - ctx), min(len(lines), ln_idx + ctx + 1)
+                                        item["context"] = ["%d: %s" % (j + 1, lines[j][:200]) for j in range(lo, hi)]
+                                    hits.append(item)
+                        else:
+                            hits = _search_text(full, query.lower())
+                            total += sum(h.get("count", 1) if isinstance(h, dict) else 1 for h in hits)
+                    elif ext == ".docx":
+                        hits = _search_docx(full, query.lower())
+                    elif ext in (".xlsx", ".xlsm"):
+                        hits = _search_xlsx(full, query.lower())
+                    elif ext == ".pdf":
+                        hits = _search_pdf(full, query.lower())
+                    else:
+                        hits = []
+                except Exception as e:
+                    hits = [{"error": "не удалось прочитать: %s" % str(e)[:150]}]
+                if hits:
+                    results.append({"file": _display(full, _project), "matches": hits})
+            if code_mode and returned >= limit:
+                # досчитаем грубо наличие следующих совпадений, не перебирая весь гигабайт
+                stop = True
                 break
-        if total_matches >= 80:
+        if stop:
             break
-    return _j({"query": query, "files_with_matches": len(results), "results": results,
-               "note": "показано не более 80 совпадений" if total_matches >= 80 else None})
+
+    if code_mode:
+        # Определим, есть ли ещё совпадения после limit для честного has_more/cursor
+        has_more = False
+        next_cursor = skip + returned
+        probe = skip + returned
+        for r in results:
+            pass
+        # быстрая проверка: нашли ли мы лимит и остался ли файл
+        # (для корректного next_cursor проверим остаток последних файлов лёгким проходом)
+        remaining = 0
+        scanned = 0
+        for dirpath, dirnames, filenames in os.walk(root_dir):
+            dirnames[:] = [d for d in sorted(dirnames) if not d.startswith(".") and not (code_mode and any(fnmatch.fnmatch(d.lower(), m) for m in exc_masks))]
+            for name in sorted(filenames):
+                full = os.path.join(dirpath, name)
+                rel = os.path.relpath(full, ws).replace(os.sep, "/")
+                ext = os.path.splitext(name)[1].lower()
+                if (ext_filter and ext != ext_filter) or name.startswith("~$") or name.startswith(".") or _match_mask(rel, name, exc_masks):
+                    continue
+                if inc_masks and not _match_mask(rel, name, inc_masks):
+                    continue
+                lines, _ = _read_code_lines(full) or (None, False)
+                if lines is None:
+                    continue
+                for line in lines:
+                    if rx.search(line):
+                        scanned += 1
+                        if scanned > probe:
+                            remaining += 1
+                            if remaining >= 1:
+                                break
+                if remaining:
+                    break
+            if remaining:
+                break
+        has_more = remaining > 0
+        out = {
+            "query": query, "mode": "code" if code_mode else "documents",
+            "files_shown": len(results), "matches_shown": returned,
+            "cursor": skip, "has_more": has_more,
+            "next_cursor": next_cursor if has_more else None,
+            "results": results,
+        }
+        if has_more:
+            out["note"] = "Есть ещё совпадения: вызовите search_in_files с теми же параметрами и cursor=%d." % next_cursor
+        return _j(out)
+    return _j({"query": query, "files_with_matches": len(results), "results": results})
 
 
 def _search_text(full, needle):
@@ -555,6 +727,433 @@ def calculate(expression):
 # ---------------------------------------------------------------------------
 # Группа B: самостоятельная деятельность (режим «Полная автономность»)
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Разработка кода: точечные правки (edit_file) и карта символов (code_outline)
+# Выполняются сервером на диске проекта (не через subprocess и не в песочнице).
+# Пути ограничены рабочей папкой проекта через _resolve.
+# ---------------------------------------------------------------------------
+_EDIT_FORBIDDEN_DIRS = {"node_modules", ".git", "__pycache__", ".venv", "venv", ".next"}
+_EDIT_SKIP_EXTS = {".exe", ".dll", ".pyd", ".zip", ".png", ".jpg", ".jpeg", ".gif", ".pdf",
+                   ".docx", ".xlsx", ".pptx", ".pyc", ".ico", ".woff", ".woff2", ".ttf"}
+
+
+def _read_source_text(path):
+    ext = os.path.splitext(path)[1].lower()
+    if ext in _EDIT_SKIP_EXTS:
+        raise ToolError("Бинарный формат %s не редактируется текстовыми инструментами." % (ext or path))
+    with open(path, "rb") as f:
+        raw = f.read(12 * 1024 * 1024 + 1)
+    if len(raw) > 12 * 1024 * 1024:
+        raise ToolError("Файл больше 12 МБ — слишком большой для точечной правки через edit_file.")
+    if b"\x00" in raw[:8192]:
+        raise ToolError("Файл выглядит как бинарный (содержит NUL) — редактирование отклонено.")
+    bom_flag = raw.startswith(b"\xef\xbb\xbf")
+    body = raw[3:] if bom_flag else raw
+    encoding = "utf-8"
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError:
+        try:
+            text = body.decode("cp1251")
+            encoding = "cp1251"
+        except UnicodeDecodeError:
+            text = body.decode("utf-8", errors="replace")
+            encoding = "utf-8"
+    crlf = ("\r\n" in text)
+    norm = text.replace("\r\n", "\n")
+    return norm, encoding, bom_flag, crlf
+
+
+def _write_source_text(path, norm_text, encoding="utf-8", bom_flag=False, crlf=False):
+    text = norm_text.replace("\n", "\r\n") if crlf else norm_text
+    data = text.encode(encoding)
+    if bom_flag:
+        data = b"\xef\xbb\xbf" + data
+    folder = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".krab_edit_", dir=folder)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        if os.path.exists(path):
+            shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def _unified_diff_snippet(path, before, after, max_lines=180):
+    b_lines = before.splitlines()
+    a_lines = after.splitlines()
+    diff = list(difflib.unified_diff(b_lines, a_lines, fromfile="a/" + path, tofile="b/" + path, n=3, lineterm=""))
+    plus = sum(1 for l in diff if l.startswith("+") and not l.startswith("+++"))
+    minus = sum(1 for l in diff if l.startswith("-") and not l.startswith("---"))
+    clipped = len(diff) > max_lines
+    if clipped:
+        diff = diff[:max_lines] + ["... (diff обрезан: показаны %d из %d строк)" % (max_lines, len(diff))]
+    return "\n".join(diff), plus, minus, clipped
+
+
+def edit_file(filepath, old_text="", new_text="", replacements=None,
+              expected_replacements=None, dry_run=False, _project=None):
+    """Точечная замена фрагментов в файле с сохранением BOM/переводов строк и компактным diff."""
+    rel_disp = (filepath or "").strip().replace("\\", "/")
+    path = _resolve(filepath, _project)
+    if not os.path.isfile(path):
+        raise ToolError("Файл не найден: %s (создать новый файл можно через write_text_file)" % rel_disp)
+    norm_parts = []
+    if isinstance(replacements, str):
+        try:
+            replacements = json.loads(replacements)
+        except json.JSONDecodeError as e:
+            raise ToolError("replacements должен быть массивом объектов {old, new}: %s" % e)
+    if replacements is not None:
+        if not isinstance(replacements, list) or not replacements:
+            raise ToolError("replacements должен быть непустым списком {old, new} (или передайте old_text/new_text).")
+        for idx, item in enumerate(replacements):
+            if not isinstance(item, dict):
+                raise ToolError("Элемент replacements[%d] должен быть объектом {old, new}." % idx)
+            o = str(item.get("old") if item.get("old") is not None else "")
+            nw = str(item.get("new") if item.get("new") is not None else "")
+            exp = item.get("expected_replacements", item.get("count", None))
+            norm_parts.append((o, nw, exp))
+    else:
+        if not old_text:
+            raise ToolError("old_text не может быть пустым. Передайте точный фрагмент для замены (или список replacements).")
+        norm_parts.append((str(old_text), str(new_text if new_text is not None else ""), expected_replacements))
+
+    before, encoding, bom_flag, crlf = _read_source_text(path)
+    current = before
+    applied = []
+    for idx, (o_raw, nw_raw, exp) in enumerate(norm_parts):
+        o = o_raw.replace("\r\n", "\n")
+        nw = nw_raw.replace("\r\n", "\n")
+        if not o:
+            raise ToolError("Пустой old в правке №%d." % (idx + 1))
+        if o == nw:
+            raise ToolError("В правке №%d old и new совпадают — менять нечего." % (idx + 1))
+        found = current.count(o)
+        expected = 1 if exp in (None, "") else max(1, int(exp))
+        if found != expected:
+            hint = ""
+            if found == 0:
+                hint = " Проверьте пробелы/отступы (прочитайте фрагмент через read_text_file или найдите через search_in_files) и повторите."
+            elif found > expected:
+                hint = (" Фрагмент встречается %d раз — сделайте его длиннее (добавьте соседние строки), "
+                        "чтобы он стал уникальным, либо укажите expected_replacements=%d явно." % (found, found))
+            raise ToolError("Правка №%d в %s НЕ применена: фрагмент найден %d раз, ожидалось %d.%s "
+                            "Файл не изменён." % (idx + 1, rel_disp, found, expected, hint))
+        current = current.replace(o, nw)
+        applied.append({"part": idx + 1, "replacements": found, "old_chars": len(o), "new_chars": len(nw)})
+
+    diff_txt, plus, minus, diff_clipped = _unified_diff_snippet(rel_disp, before, current)
+    changed = (current != before)
+    if changed and not dry_run:
+        _write_source_text(path, current, encoding, bom_flag, crlf)
+    return _j({
+        "ok": True, "file": rel_disp, "dry_run": bool(dry_run), "written": bool(changed and not dry_run),
+        "changed": changed, "applied_parts": applied,
+        "lines_added": plus, "lines_removed": minus,
+        "encoding": encoding + ("+BOM" if bom_flag else ""), "line_endings": "CRLF" if crlf else "LF",
+        "diff": diff_txt,
+        "note": "Проверка на диске не выполнялась (dry_run)." if dry_run else "Записано атомарно. Рекомендуется syntax_check.",
+    })
+
+
+def _js_mask_spans(text):
+    """Заполняет массив флагов: где символ находится внутри строки/комментария (для подсчёта скобок)."""
+    n = len(text)
+    inside = bytearray(n)
+    i = 0
+    state = 0  # 0 code, 1 sq, 2 dq, 3 tpl, 4 line_comment, 5 block_comment, 6 regex
+    brace_tpl = 0
+    prev_sig = ""
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if state == 4:
+            inside[i] = 1
+            if ch == "\n":
+                state = 0
+            i += 1
+            continue
+        if state == 5:
+            inside[i] = 1
+            if ch == "*" and nxt == "/":
+                inside[i + 1] = 1
+                state = 0
+                i += 2
+                continue
+            i += 1
+            continue
+        if state in (1, 2, 3, 6):
+            inside[i] = 1
+            if ch == "\\":
+                if i + 1 < n:
+                    inside[i + 1] = 1
+                i += 2
+                continue
+            if state == 3 and ch == "$" and nxt == "{":
+                i += 2
+                continue
+            if (state == 1 and ch == "'") or (state == 2 and ch == '"') or (state == 3 and ch == "`") or (state == 6 and ch == "/"):
+                state = 0
+            i += 1
+            continue
+        # code
+        if ch == "/" and nxt == "/":
+            inside[i] = inside[i + 1] = 1
+            state = 4
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            inside[i] = inside[i + 1] = 1
+            state = 5
+            i += 2
+            continue
+        if ch in ("'", '"', "`"):
+            inside[i] = 1
+            state = {"'": 1, '"': 2, "`": 3}[ch]
+            i += 1
+            continue
+        if ch in "([{" or (ch and not ch.isspace()):
+            prev_sig = ch
+        i += 1
+    return inside
+
+
+def _js_symbol_end(text, start, inside):
+    """Возвращает позицию сразу после конца JS-объявления (функции/класса/переменной-функции)."""
+    n = len(text)
+    i = start
+    paren = sq = brace = 0
+    seen_open_brace = False
+    while i < n and i - start < 400000:
+        if inside[i]:
+            i += 1
+            continue
+        c = text[i]
+        if c == "(":
+            paren += 1
+        elif c == ")":
+            paren = max(0, paren - 1)
+        elif c == "[":
+            sq += 1
+        elif c == "]":
+            sq = max(0, sq - 1)
+        elif c == "{":
+            brace += 1
+            seen_open_brace = True
+        elif c == "}":
+            if brace > 0:
+                brace -= 1
+            # все блоки закрыты — конец функции/класса/arrow-тела
+            if seen_open_brace and brace == 0 and paren == 0 and sq == 0:
+                # захватим точку с запятой после } для переменных (const f = () => {...};)
+                j = i + 1
+                while j < n and text[j] in " \t\r":
+                    j += 1
+                if j < n and text[j] == ";" and not inside[j]:
+                    j += 1
+                return j
+        elif c == ";" and not seen_open_brace and paren == 0 and sq == 0:
+            return i + 1
+        i += 1
+    return min(n, start + 2000)
+
+
+def _py_outline(text, path=""):
+    import ast as _ast
+    try:
+        tree = _ast.parse(text)
+    except SyntaxError as e:
+        raise ToolError("Синтаксическая ошибка Python в %s (строка %s): %s" % (path, e.lineno, e.msg))
+    symbols = []
+    routes = []
+
+    def _decorators(node):
+        out = []
+        for d in getattr(node, "decorator_list", []):
+            try:
+                s = _ast.unparse(d)
+            except Exception:
+                s = ""
+            if s:
+                out.append(s)
+                m = re.match(r"^(?:[\w.]+\.)?(get|post|put|patch|delete|options|head)\((.*)\)$", s)
+                if m:
+                    routes.append({"method": m.group(1).upper(), "path": m.group(2)[:80].strip("'\""),
+                                   "handler": "", "line": getattr(node, "lineno", 0)})
+        return out
+
+    def _visit(body, prefix="", cls=""):
+        for node in body:
+            if isinstance(node, _ast.ClassDef):
+                bases = []
+                for b in node.bases:
+                    try:
+                        bases.append(_ast.unparse(b))
+                    except Exception:
+                        pass
+                qual = prefix + node.name
+                symbols.append({"kind": "class", "name": qual, "line": node.lineno,
+                                "end_line": getattr(node, "end_lineno", node.lineno),
+                                "signature": ("bases: " + ", ".join(bases)) if bases else "",
+                                "decorators": _decorators(node)})
+                _visit(node.body, qual + ".", cls + node.name)
+            elif isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+                qual = prefix + node.name
+                deco = _decorators(node)
+                is_method = bool(cls and ("self" in _arg_names(node.args)[:1] or "cls" in _arg_names(node.args)[:1]))
+                kind = "method" if is_method else "function"
+                try:
+                    args_s = _ast.unparse(node.args)
+                except Exception:
+                    args_s = ""
+                for r in routes[::-1]:
+                    if r["line"] == node.lineno and not r["handler"]:
+                        r["handler"] = qual
+                symbols.append({"kind": kind, "name": qual, "line": node.lineno,
+                                "end_line": getattr(node, "end_lineno", node.lineno),
+                                "signature": ("async " if isinstance(node, _ast.AsyncFunctionDef) else "") + "(" + args_s + ")",
+                                "decorators": deco})
+                _visit(node.body, qual + ".", cls if is_method else "")
+            elif isinstance(node, _ast.If):
+                _visit(node.body, prefix, cls)
+                _visit(node.orelse, prefix, cls)
+    _visit(tree.body)
+    routes_out = [r for r in routes if r["handler"]]
+    return symbols, routes_out
+
+
+def _arg_names(args):
+    return [a.arg for a in args.args]
+
+
+_JS_DECL_PATTERNS = [
+    ("function", re.compile(r"\b(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(")),
+    ("class", re.compile(r"\b(?:export\s+)?class\s+([A-Za-z_$][\w$]*)\b")),
+    ("variable", re.compile(r"\b(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\(")),
+    ("arrow", re.compile(r"\b(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?[A-Za-z_$][\w$]*\s*=>")),
+    ("route", re.compile(r"\b(?:app|router|server|api)\.(get|post|put|patch|delete|use|all)\s*\(\s*(['\"`])([^'\"`]+)\2")),
+]
+
+
+def _js_outline(text):
+    inside = _js_mask_spans(text)
+    line_starts = [0]
+    for m in re.finditer(r"\n", text):
+        line_starts.append(m.end())
+
+    def line_of(pos):
+        import bisect
+        return bisect.bisect_right(line_starts, pos)
+
+    symbols = []
+    routes = []
+    covered = []
+    for kind, rx in _JS_DECL_PATTERNS:
+        for m in rx.finditer(text):
+            if inside[m.start()]:
+                continue
+            s = m.start()
+            # не дублируем вложенные символы, если уже внутри другого символа, но функции-обработчики внутри роутов допускаем отдельно
+            if kind != "route":
+                if any(a <= s < b for a, b in covered):
+                    continue
+            ln = line_of(s)
+            if kind == "route":
+                handler_name = ""
+                end = min(len(text), s + 6000)
+                seg = text[s:end]
+                hm = re.search(r",\s*(?:async\s+)?(?:function\s+)?([A-Za-z_$][\w$]*)\s*(?:\(|=>)", seg)
+                if hm and inside[s + hm.start()] == 0:
+                    handler_name = hm.group(1)
+                routes.append({"method": m.group(1).upper(), "path": m.group(3),
+                               "handler": handler_name, "line": ln})
+                symbols.append({"kind": "route", "name": "%s %s" % (m.group(1).upper(), m.group(3)),
+                                "line": ln, "end_line": ln, "signature": m.group(3)})
+                continue
+            name = m.group(1)
+            end = _js_symbol_end(text, s, inside)
+            covered.append((s, end))
+            line_txt = text[s:text.find("\n", s) if text.find("\n", s) != -1 else s + 200][:200].strip()
+            eline = line_of(end)
+            symbols.append({"kind": "class" if kind == "class" else "function",
+                            "name": name, "line": ln, "end_line": eline, "signature": line_txt})
+    # методы классов (Method(args) { ... })
+    class_ranges = [(s["line"], s["end_line"], s["name"]) for s in symbols if s["kind"] == "class"]
+    for cls_line, cls_end, cls_name in class_ranges:
+        lines = text.splitlines()
+        depth = 0
+        started = False
+        for ln in range(cls_line - 1, min(len(lines), cls_end)):
+            line = lines[ln]
+            for mm in re.finditer(r"^\s*(?:async\s+)?([A-Za-z_$][\w$]*)\s*\(([^)]*)\)\s*\{", line):
+                nm = mm.group(1)
+                if nm in ("if", "for", "while", "switch", "catch", "function", "constructor"):
+                    continue
+                symbols.append({"kind": "method", "name": "%s.%s" % (cls_name, nm), "line": ln + 1,
+                                "end_line": ln + 1, "signature": line.strip()[:160]})
+    symbols.sort(key=lambda x: (x["line"], x["name"]))
+    return symbols, routes
+
+
+def code_outline(path, symbol="", context_lines=8, max_symbols=250, include_methods=True, _project=None):
+    """Карта файла (функции/классы/методы/маршруты и строки) или фрагмент одного символа."""
+    target = _resolve(path, _project)
+    if not os.path.isfile(target):
+        raise ToolError("Файл не найден: %s" % path)
+    norm, _, _, _ = _read_source_text(target)
+    lines = norm.splitlines()
+    ext = os.path.splitext(target)[1].lower()
+    if ext == ".py":
+        symbols, routes = _py_outline(norm, path)
+    elif ext in (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".vue"):
+        symbols, routes = _js_outline(norm)
+    else:
+        raise ToolError("code_outline поддерживает .py, .js/.mjs/.cjs, .ts/.tsx/.jsx, .vue. Для этого файла используйте read_text_file/search_in_files.")
+
+    if (symbol or "").strip():
+        q = symbol.strip()
+        ql = q.lower()
+        matches = [s for s in symbols if s["name"] == q]
+        if not matches:
+            matches = [s for s in symbols if s["name"].lower() == ql]
+        if not matches:
+            short = q.split(".")[-1].lower()
+            matches = [s for s in symbols if s["name"].split(".")[-1].lower() == short]
+        if not matches:
+            raise ToolError("Символ «%s» не найден в %s. Вызовите code_outline без symbol, чтобы увидеть карту." % (symbol, path))
+        ctx = max(0, min(30, int(context_lines if context_lines is not None else 8)))
+        out_items = []
+        for s in matches[:3]:
+            start = max(1, s["line"] - ctx)
+            end = min(len(lines), s["end_line"] + ctx)
+            body = ["%d: %s" % (i, lines[i - 1]) for i in range(start, end + 1)]
+            out_items.append({"symbol": s, "start_line": start, "end_line": end, "code": "\n".join(body)[:18000]})
+        return _j({"ok": True, "file": str(path).replace("\\", "/"), "total_lines": len(lines),
+                   "matches": out_items, "routes_count": len(routes)})
+
+    # карта файла: ограничиваем гигантские списки методов
+    shown = symbols
+    if not include_methods:
+        shown = [s for s in symbols if s["kind"] != "method"]
+    truncated = len(shown) > max_symbols
+    if max_symbols and max_symbols < 10000:
+        shown = shown[:max(10, min(2000, int(max_symbols)))]
+    return _j({
+        "ok": True, "file": str(path).replace("\\", "/"), "total_lines": len(lines),
+        "symbols_total": len(symbols), "symbols_shown": len(shown), "truncated": truncated,
+        "symbols": shown,
+        "routes": routes[:200], "routes_total": len(routes),
+        "hint": "Чтобы прочитать один символ целиком, вызовите code_outline(path, symbol='ИмяИлиКласс.Метод').",
+    })
+
 
 def write_text_file(filepath, content, mode="overwrite", _project=None):
     """Создание/перезапись (mode=overwrite) или дозапись (mode=append) текстового файла."""
@@ -1382,12 +1981,17 @@ def git_diff(target="", staged=False, _project=None):
                "stat": stat[:2000] or "(различий нет)", "diff": _clip(full) if full else "(различий нет)"})
 
 
-def git_log(count=10, _project=None):
+def git_log(count=10, path="", _project=None):
     """Последние коммиты: хеш, автор, дата, сообщение."""
     repo = _find_repo(_project)
     n = max(1, min(50, int(count or 10)))
-    code, out = _git_run(["log", "--pretty=format:%h | %an | %ad | %s", "--date=short",
-                          "-n", str(n)], repo)
+    cmd = ["log", "--pretty=format:%h | %an | %ad | %s", "--date=short", "-n", str(n)]
+    if (path or "").strip():
+        rel = path.strip().replace("\\", "/")
+        if rel.startswith("-") or ".." in rel.split("/"):
+            raise ToolError("Недопустимый путь для git_log: %s" % path)
+        cmd += ["--", rel]
+    code, out = _git_run(cmd, repo)
     return _j({"commits": out if out else "(коммитов нет — репозиторий пуст)"})
 
 
@@ -1414,25 +2018,89 @@ def git_branch(action="list", name="", _project=None):
     raise ToolError("Неизвестное действие: %s (list | create | switch)" % act)
 
 
-def git_commit(message, add_all=True, _project=None):
-    """Коммитит изменения: сначала add -A (если add_all), затем commit с сообщением."""
+def _git_safe_rel_files(files, repo, ws):
+    if isinstance(files, str):
+        raw = files.strip()
+        try:
+            parsed = json.loads(raw)
+            files = parsed if isinstance(parsed, list) else [raw]
+        except json.JSONDecodeError:
+            files = [x.strip() for x in re.split(r"[,\n]+", raw) if x.strip()]
+    if not isinstance(files, list) or not files:
+        raise ToolError("files должен быть непустым списком путей файлов.")
+    out_paths = []
+    for item in files[:200]:
+        rel = str(item or "").strip().replace("\\", "/")
+        if not rel or rel.startswith("-") or "\x00" in rel:
+            raise ToolError("Недопустимый путь файла для git: %r" % item)
+        # путь может быть задан от папки проекта (ws) или от корня репозитория
+        cand_ws = os.path.realpath(os.path.join(ws, rel))
+        cand_repo = os.path.realpath(os.path.join(repo, rel))
+        chosen = cand_repo
+        if not os.path.exists(cand_repo) and os.path.exists(cand_ws):
+            chosen = cand_ws
+        if chosen != repo and not chosen.startswith(os.path.realpath(repo) + os.sep):
+            raise ToolError("Файл вне репозитория запрещён для коммита: %s" % rel)
+        repo_rel = os.path.relpath(chosen, os.path.realpath(repo)).replace(os.sep, "/")
+        if repo_rel.startswith("../") or repo_rel == "..":
+            raise ToolError("Файл вне репозитория запрещён: %s" % rel)
+        if repo_rel not in out_paths:
+            out_paths.append(repo_rel)
+    return out_paths
+
+
+def _git_project_rules(p=None):
+    try:
+        with open(os.path.join(_workspace(p), "project.json"), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _git_protected_branches(p=None):
+    data = _git_project_rules(p)
+    raw = data.get("git_protected_branches") or ""
+    if isinstance(raw, list):
+        items = [str(x).strip() for x in raw if str(x).strip()]
+    else:
+        items = [x.strip() for x in re.split(r"[,;\s]+", str(raw)) if x.strip()]
+    return items, bool(data.get("git_allow_protected_push", False))
+
+
+def git_commit(message, add_all=True, files=None, _project=None):
+    """Точечный коммит (по списку files — безопасный режим, не трогает чужие изменения) или add_all."""
     repo = _find_repo(_project)
     msg = (message or "").strip()
     if not msg:
         raise ToolError("Нужно сообщение коммита (message).")
     code, st = _git_run(["status", "--porcelain"], repo)
-    if add_all:
+    paths = None
+    if files is not None and files != [] and files != "":
+        paths = _git_safe_rel_files(files, repo, _workspace(_project))
+        _git_run(["add", "--"] + paths, repo)
+    elif add_all:
         _git_run(["add", "-A"], repo)
     elif not st.strip():
         return _j({"ok": True, "committed": False, "note": "нечего коммитить — рабочая копия чистая"})
     _git_identity(repo)
-    code, out = _git_run(["commit", "-m", msg], repo)
+    cmd = ["commit", "-m", msg]
+    if paths is not None:
+        # коммитим только указанные пути: случайно добавленные в индекс чужие файлы не попадут в коммит
+        cmd += ["--"] + paths
+    code, out = _git_run(cmd, repo)
     if code != 0:
         if "nothing to commit" in out:
             return _j({"ok": True, "committed": False, "note": "нечего коммитить — изменений нет"})
         raise ToolError("git commit: %s" % out[:800])
     code, head = _git_run(["log", "-1", "--pretty=format:%h %s"], repo)
-    return _j({"ok": True, "committed": True, "commit": head})
+    _, files_out = _git_run(["show", "--pretty=format:", "--name-only", "HEAD"], repo)
+    committed_files = [x for x in (files_out or "").splitlines() if x.strip()][:80]
+    return _j({"ok": True, "committed": True, "commit": head,
+               "committed_files": committed_files,
+               "files_count": len(committed_files),
+               "note": ("В коммит вошли только указанные в files файлы — проверьте committed_files." if paths is not None
+                        else "Коммит включил изменения индекса/add_all — проверьте committed_files.")})
 
 
 def git_pull(_project=None):
@@ -1457,6 +2125,12 @@ def git_push(branch="", _project=None):
         raise ToolError("Не определена текущая ветка — укажите branch.")
     if not _GIT_BRANCH_RE.match(branch):
         raise ToolError("Недопустимое имя ветки: %r" % branch)
+    prot_list, allow_prot = _git_protected_branches(_project)
+    if branch in prot_list and not allow_prot:
+        raise ToolError("Ветка «%s» входит в защищённые ветки проекта (%s), прямой пуш в неё запрещён настройкой. "
+                        "Создайте ветку изменений: git_branch(action=\"create\", name=\"fix/...\") и запушьте её "
+                        "через git_push(branch=\"fix/...\"). Либо попросите пользователя включить «Разрешить прямой пуш "
+                        "в защищённые ветки» в диалоге «Репозиторий»." % (branch, ", ".join(prot_list)))
     code, out = _git_run(_git_auth_args() + ["push", "-u", "origin", branch], repo, timeout=120)
     if code != 0:
         hint = _git_error_hint(out)
@@ -1578,6 +2252,260 @@ def bsl_check(path="", _project=None):
         shutil.rmtree(out_dir, ignore_errors=True)
 
 
+
+
+def _git_rev_arg(value, what="ref"):
+    v = str(value or "").strip()
+    if v.startswith("-") or "\x00" in v or re.search(r"[;\n\r]", v):
+        raise ToolError("Недопустимый аргумент %s: %r" % (what, value))
+    return v
+
+
+def git_show(commit="", file_path="", max_chars=18000, _project=None):
+    """Просмотр коммита или версии файла из указанного коммита (git show commit:file)."""
+    repo = _find_repo(_project)
+    c = _git_rev_arg(commit or "HEAD", "commit")
+    if ".." in c and "..." not in c:
+        # для диапазона допускаем только git show двух коммитов через diff, проще подсказать
+        raise ToolError("Для сравнения коммитов используйте git_diff(target='%s')." % c)
+    f = str(file_path or "").strip().replace("\\", "/")
+    lim = max(1000, min(40000, int(max_chars or 18000)))
+    if f:
+        if f.startswith("/") or ".." in f.split("/") or ":" in f:
+            raise ToolError("Недопустимый путь файла для git_show: %s" % file_path)
+        code, out = _git_run(["show", "%s:%s" % (c, f)], repo)
+        if code != 0:
+            raise ToolError("git show %s:%s не удалось: %s" % (c, f, out[:600]))
+        truncated = len(out) > lim
+        return _j({"ok": True, "commit": c, "file": f, "total_chars": len(out), "truncated": truncated,
+                   "content": out[:lim]})
+    code, out = _git_run(["show", "--stat", "--format=fuller", c], repo)
+    if code != 0:
+        raise ToolError("git show %s не удалось: %s" % (c, out[:600]))
+    out2_code, diff_out = _git_run(["show", "--format=", "--patch", c], repo)
+    full = out + ("\n\n" + diff_out if diff_out else "")
+    truncated = len(full) > lim
+    return _j({"ok": True, "commit": c, "total_chars": len(full), "truncated": truncated,
+               "content": full[:lim],
+               "hint": ("Вывод обрезан. Для одного файла передайте file_path." if truncated else "")})
+
+
+def git_blame(file_path, start_line=None, end_line=None, max_lines=120, _project=None):
+    """Кто и каким коммитом последний раз менял строки файла (git blame)."""
+    repo = _find_repo(_project)
+    rel = str(file_path or "").strip().replace("\\", "/")
+    if not rel or rel.startswith("/") or ".." in rel.split("/") or rel.startswith("-"):
+        raise ToolError("Недопустимый путь файла для git_blame: %s" % file_path)
+    cmd = ["blame", "--line-porcelain"]
+    if start_line is not None:
+        s = max(1, int(start_line))
+        e = max(s, int(end_line or s))
+        cmd += ["-L", "%d,%d" % (s, e)]
+    cmd += ["--", rel]
+    code, out = _git_run(cmd, repo)
+    if code != 0:
+        raise ToolError("git blame %s не удалось: %s" % (rel, out[:600]))
+    entries = []
+    cur = None
+    limit_n = max(5, min(400, int(max_lines or max_lines or 120)))
+    for line in out.splitlines():
+        m = re.match(r"^([0-9a-f]{40}) \d+ (\d+)(?: (\d+))?$", line)
+        if m:
+            if cur and cur.get("text"):
+                entries.append(cur)
+            cur = {"commit": m.group(1)[:9], "line": int(m.group(2)), "author": "", "date": "", "summary": "", "text": ""}
+        elif cur is not None:
+            if line.startswith("author ") and not cur["author"]:
+                cur["author"] = line[7:][:80]
+            elif line.startswith("author-time ") and not cur["date"]:
+                try:
+                    cur["date"] = datetime.utcfromtimestamp(int(line[12:].strip())).strftime("%Y-%m-%d")
+                except Exception:
+                    pass
+            elif line.startswith("summary ") and not cur["summary"]:
+                cur["summary"] = line[8:][:140]
+            elif line.startswith("\t"):
+                cur["text"] = line[1:][:220]
+    if cur and cur.get("text"):
+        entries.append(cur)
+    total = len(entries)
+    entries = entries[:limit_n]
+    return _j({"ok": True, "file": rel, "lines_shown": total, "total_lines": len(entries),
+               "truncated": total > len(entries), "lines": entries})
+
+
+# ---------------------------------------------------------------------------
+# syntax_check: проверка кода БЕЗ его выполнения (парсинг)
+# Python — ast.parse (не импортирует модуль и не исполняет его).
+# JS — node --check по пути из NODE_CMD (общие настройки) или из PATH.
+# JSON — json.loads.
+# ---------------------------------------------------------------------------
+def find_node_cmd():
+    """Путь к node: настройки общие NODE_CMD, иначе поиск node/node.exe в PATH."""
+    cfg = (os.environ.get("NODE_CMD") or "").strip().strip('"')
+    if cfg:
+        if os.path.isfile(cfg):
+            return cfg
+        if not os.path.splitext(cfg)[1]:
+            # пользователь мог указать папку с node.exe
+            cand = os.path.join(cfg, "node.exe" if os.name == "nt" else "node")
+            if os.path.isfile(cand):
+                return cand
+        return cfg
+    found = shutil.which("node.exe") or shutil.which("node")
+    return found or ""
+
+
+def _extract_html_scripts(text):
+    """Достаёт inline <script> без src из HTML, чтобы проверить их node --check."""
+    blocks = []
+    for m in re.finditer(r"<script\b([^>]*)>(.*?)</script\s*>", text, re.I | re.S):
+        attrs, body = m.group(1) or "", m.group(2) or ""
+        if re.search(r"\bsrc\s*=", attrs, re.I):
+            continue
+        tmatch = re.search(r"\btype\s*=\s*['\"]([^'\"]+)['\"]", attrs, re.I)
+        if tmatch:
+            t = tmatch.group(1).lower()
+            if any(x in t for x in ("json", "template", "importmap")):
+                continue
+        if body.strip():
+            blocks.append(body)
+    return blocks
+
+
+def syntax_check(paths=None, language="", max_files=40, _project=None):
+    """Проверка синтаксиса Python/JS/JSON без выполнения кода."""
+    if isinstance(paths, str):
+        raw = paths.strip()
+        try:
+            parsed = json.loads(raw)
+            paths = parsed if isinstance(parsed, list) else [raw]
+        except json.JSONDecodeError:
+            paths = [x.strip() for x in re.split(r"[,;\n]+", raw) if x.strip()]
+    elif paths is None or paths == "":
+        paths = []
+    if not isinstance(paths, list):
+        raise ToolError("paths должен быть списком путей (или одним путём строкой).")
+    if not paths:
+        raise ToolError("Укажите paths — список файлов для проверки синтаксиса (например server/app.py).")
+    lim = max(1, min(100, int(max_files or 40)))
+    node_cmd = find_node_cmd()
+    results = []
+    checked = 0
+    for item in paths:
+        if checked >= lim:
+            results.append({"path": str(item), "skipped": "достигнут лимит файлов за вызов (%d)" % lim})
+            continue
+        rel = str(item or "").strip().replace("\\", "/")
+        full = _resolve(rel, _project)
+        if not os.path.isfile(full):
+            results.append({"path": rel, "ok": False, "errors": [{"message": "Файл не найден"}]})
+            continue
+        ext = os.path.splitext(full)[1].lower()
+        lang = (language or "").strip().lower()
+        if not lang:
+            if ext == ".py":
+                lang = "python"
+            elif ext in (".js", ".mjs", ".cjs", ".jsx"):
+                lang = "javascript"
+            elif ext == ".json":
+                lang = "json"
+            elif ext in (".html", ".htm"):
+                lang = "html"
+            else:
+                lang = ext.lstrip(".") or "unknown"
+
+        if lang in ("python", "py"):
+            try:
+                with open(full, "r", encoding="utf-8-sig", errors="replace") as f:
+                    code_txt = f.read()
+                ast.parse(code_txt, filename=rel)
+                results.append({"path": rel, "language": "python", "ok": True, "errors": []})
+            except SyntaxError as e:
+                results.append({"path": rel, "language": "python", "ok": False, "errors": [{
+                    "line": e.lineno, "col": e.offset, "message": str(e.msg),
+                    "snippet": (e.text or "").strip()[:200]}]})
+            except Exception as e:
+                results.append({"path": rel, "language": "python", "ok": False, "errors": [{"message": str(e)[:200]}]})
+            checked += 1
+
+        elif lang in ("javascript", "js", "node", "html"):
+            if not node_cmd or not os.path.isfile(node_cmd):
+                results.append({"path": rel, "language": "javascript", "ok": None, "checked": False, "errors": [{
+                    "message": "Путь к node не задан или файл не найден (%s). Укажите путь к node.exe в общих настройках КРАБа "
+                               "(шестерёнка) → «Путь к node.exe» или установите Node.js в PATH." % (node_cmd or "не найден в PATH")}]})
+                continue
+            if lang == "html" or ext in (".html", ".htm"):
+                with open(full, "r", encoding="utf-8-sig", errors="replace") as f:
+                    blocks = _extract_html_scripts(f.read())
+                if not blocks:
+                    results.append({"path": rel, "language": "html", "ok": True, "note": "Внешние/пустые скрипты не проверялись", "errors": []})
+                    continue
+                errs = []
+                for bi, body in enumerate(blocks):
+                    code_r, msg = _run_node_check(node_cmd, body, "script_%d.js" % bi)
+                    if code_r != 0:
+                        errs.append({"script_block": bi + 1, "message": msg[:600]})
+                results.append({"path": rel, "language": "html", "blocks_checked": len(blocks),
+                                "ok": not errs, "errors": errs})
+            else:
+                with open(full, "r", encoding="utf-8-sig", errors="replace") as f:
+                    body = f.read()
+                code_r, msg = _run_node_check(node_cmd, body, os.path.basename(full))
+                if code_r == 0:
+                    results.append({"path": rel, "language": "javascript", "ok": True, "errors": []})
+                else:
+                    ln_m = re.search(r":(\d+)(?::\d+)?\s*$", msg.splitlines()[1] if len(msg.splitlines()) > 1 else "", re.M)
+                    results.append({"path": rel, "language": "javascript", "ok": False, "errors": [{
+                        "message": msg[:700]}]})
+            checked += 1
+
+        elif lang == "json":
+            try:
+                with open(full, "r", encoding="utf-8-sig") as f:
+                    json.load(f)
+                results.append({"path": rel, "language": "json", "ok": True, "errors": []})
+            except Exception as e:
+                results.append({"path": rel, "language": "json", "ok": False, "errors": [{"message": str(e)[:300]}]})
+            checked += 1
+        else:
+            results.append({"path": rel, "language": lang, "skipped": True,
+                            "note": "Язык %s не поддерживается syntax_check (доступны Python, JS, JSON, inline-JS в HTML)." % lang})
+    ok_all = all(r.get("ok") is not False for r in results if not r.get("skipped"))
+    return _j({"ok": ok_all, "files": results,
+               "summary": {"checked": sum(1 for r in results if r.get("ok") is True),
+                           "failed": sum(1 for r in results if r.get("ok") is False),
+                           "skipped": sum(1 for r in results if r.get("skipped"))},
+               "node_cmd": node_cmd if node_cmd and os.path.isfile(node_cmd) else ""})
+
+
+def _run_node_check(node_cmd, source_text, label):
+    """node --check для текста кода (передаётся временным файлом с расширением .js/.mjs в TEMP)."""
+    tmp = os.path.join(tempfile.gettempdir(), "krab_jschk_%d_%s" % (os.getpid(), re.sub(r"[^A-Za-z0-9_.-]", "_", label)[:50]))
+    if not tmp.endswith((".js", ".mjs")):
+        tmp += ".js"
+    env = {"PATH": os.environ.get("PATH", ""), "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
+           "TEMP": tempfile.gettempdir(), "TMP": tempfile.gettempdir()}
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(source_text)
+        proc = subprocess.run([node_cmd, "--check", tmp], capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=20, cwd=tempfile.gettempdir(), env=env)
+        out = (proc.stderr or proc.stdout or "").replace(tmp, label)
+        return proc.returncode, out.strip()
+    except subprocess.TimeoutExpired:
+        return 1, "node --check превысил таймаут 20 сек"
+    except Exception as e:
+        return 1, "Не удалось запустить node (%s): %s" % (node_cmd, e)
+    finally:
+        try:
+            if os.path.isfile(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+
+
+
 def create_pptx(filepath, title="", slides_json=None, _project=None):
     """Создаёт презентацию PowerPoint: slides_json — список слайдов
     {"title": "...", "bullets": ["...", "..."], "notes": "..."}."""
@@ -1643,12 +2571,20 @@ S_SEARCH = {
     "type": "function",
     "function": {
         "name": "search_in_files",
-        "description": "Полнотекстовый поиск подстроки (без учёта регистра) по всем текстовым, Word (.docx), Excel (.xlsx) и PDF файлам в workspace. Возвращает файлы, номера строк/страниц/ячеек и фрагменты.",
+        "description": "Поиск по файлам workspace: подстрока или регулярное выражение. С path/include/regex/context_lines работает поиск по коду (с масками *.js/*.py, исключениями node_modules/dist, контекстом строк и курсором пагинации cursor). По умолчанию ищет и в документах Word/Excel/PDF.",
         "parameters": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Искомая подстрока"},
-                "extension": {"type": "string", "description": "Фильтр по расширению, например 'docx' или 'pdf' (необязательно)"},
+                "query": {"type": "string", "description": "Искомая подстрока или regex (при regex=true)"},
+                "extension": {"type": "string", "description": "Фильтр по расширению, например 'py' или 'js' (необязательно)"},
+                "path": {"type": "string", "description": "Подпапка workspace для поиска (необязательно)"},
+                "regex": {"type": "boolean", "description": "true — искать как регулярное выражение"},
+                "case_sensitive": {"type": "boolean", "description": "Учитывать регистр (по умолчанию false)"},
+                "include": {"type": "string", "description": "Маски файлов через запятую, например '*.py,*.js' или 'py,ts'"},
+                "exclude": {"type": "string", "description": "Маски папок/файлов для исключения (дополнительно к node_modules/dist/.git)"},
+                "context_lines": {"type": "integer", "description": "Сколько строк контекста вокруг совпадения показывать (0–5, для кода)"},
+                "max_matches": {"type": "integer", "description": "Максимум совпадений за вызов (по умолчанию 80, максимум 300)"},
+                "cursor": {"type": "integer", "description": "Сколько первых совпадений пропустить (при has_more=true передавайте next_cursor)"},
             },
             "required": ["query"],
         },
@@ -1946,7 +2882,10 @@ S_GIT_LOG = {
         "description": "Последние коммиты репозитория: хеш, автор, дата, сообщение.",
         "parameters": {
             "type": "object",
-            "properties": {"count": {"type": "integer", "description": "Сколько коммитов (по умолчанию 10, максимум 50)"}},
+            "properties": {
+                "count": {"type": "integer", "description": "Сколько коммитов (по умолчанию 10, максимум 50)"},
+                "path": {"type": "string", "description": "Необязательно: история только одного файла или папки (относительно репозитория)"},
+            },
         },
     },
 }
@@ -1970,12 +2909,13 @@ S_GIT_COMMIT = {
     "type": "function",
     "function": {
         "name": "git_commit",
-        "description": "Коммитит изменения в репозиторий: add -A (если add_all) + commit с сообщением. Не отправляет на сервер — для этого git_push.",
+        "description": "Коммитит изменения с сообщением. ПРЕДПОЧТИТЕЛЬНЫЙ способ: передать files=['путь1', 'путь2'] — тогда в коммит войдут ТОЛЬКО эти файлы (чужие незаконченные правки не пострадают). Не отправляет на сервер — для этого git_push.",
         "parameters": {
             "type": "object",
             "properties": {
                 "message": {"type": "string", "description": "Сообщение коммита (кратко и по существу)"},
-                "add_all": {"type": "boolean", "description": "Добавить все изменения (по умолчанию true)"},
+                "files": {"type": "array", "items": {"type": "string"}, "description": "Явный список файлов для коммита (рекомендуется указывать). Если не задан — работает по add_all."},
+                "add_all": {"type": "boolean", "description": "Добавить ВСЕ изменения рабочей копии (используйте только когда все изменения в рабочей копии ваши; по умолчанию true, если files не задан)"},
             },
             "required": ["message"],
         },
@@ -2177,7 +3117,7 @@ S_STAND_BROWSER = {
                     "items": {
                         "type": "object",
                         "properties": {
-                            "action": {"type": "string", "description": "Действие: open, click, fill, press, wait, text, screenshot, check, login"},
+                            "action": {"type": "string", "description": "Действие: open, click, fill, press, wait, text, screenshot, check, login, checkpoint (метка 'с этого момента' для сети/логов), network (запросы/ответы API и статусы >=400), console_errors (JS-исключения и ошибки консоли)"},
                             "path": {"type": "string", "description": "Для open: путь на сервере проекта, например / или /settings"},
                             "url": {"type": "string", "description": "Альтернатива path для open (только адрес сервера проекта)"},
                             "selector": {"type": "string", "description": "CSS-селектор элемента (для click/fill/press/wait/text)"},
@@ -2203,16 +3143,556 @@ S_STAND_BROWSER = {
     },
 }
 
-STAND_TOOL_NAMES = {"app_request", "db_query", "db_schema", "app_server_log", "app_browser"}
+
+def stand_app_log_search(query="", file="", level="", minutes=0, context_lines=2, max_groups=25,
+                         cursor=0, tail_lines=0, _project=None, _stand_cfg=None, _ws_root=None):
+    return _stand_wrap(__import__("stand").app_log_search, dict(
+        query=query, file=file, level=level, minutes=minutes, context_lines=context_lines,
+        max_groups=max_groups, cursor=cursor, tail_lines=tail_lines,
+        _project=_project, _cfg=_stand_cfg or {}), "app_log_search")
+
+
+def stand_app_api_map(query="", path_prefix="", method="", openapi_path="", max_routes=60,
+                      _project=None, _stand_cfg=None, _ws_root=None):
+    return _stand_wrap(__import__("stand").app_api_map, dict(
+        query=query, path_prefix=path_prefix, method=method, openapi_path=openapi_path,
+        max_routes=max_routes, _project=_project, _cfg=_stand_cfg or {}), "app_api_map")
+
+
+def stand_app_api_test(name="", scenario=None, vars=None, stop_on_error=True,
+                       _project=None, _stand_cfg=None, _ws_root=None):
+    return _stand_wrap(__import__("stand").app_api_test, dict(
+        name=name, scenario=scenario, vars=vars, stop_on_error=stop_on_error,
+        _project=_project, _cfg=_stand_cfg or {}, _ws_root=_ws_root), "app_api_test")
+
+
+def stand_app_verify_update(health_path="", expect_commit="", smoke_paths=None, run_browser=True,
+                            check_db=True, _project=None, _stand_cfg=None, _ws_root=None):
+    return _stand_wrap(__import__("stand").app_verify_update, dict(
+        health_path=health_path, expect_commit=expect_commit, smoke_paths=smoke_paths,
+        run_browser=run_browser, check_db=check_db,
+        _project=_project, _cfg=_stand_cfg or {}, _ws_root=_ws_root), "app_verify_update")
+
+
+def stand_db_diag(action="explain", sql="", params=None, table="",
+                  _project=None, _stand_cfg=None, _ws_root=None):
+    return _stand_wrap(__import__("stand").db_diag, dict(
+        action=action, sql=sql, params=params, table=table,
+        _project=_project, _cfg=_stand_cfg or {}, _ws_root=_ws_root), "db_diag")
+
+
+def stand_db_migrations(action="status", dir_path="", pattern="",
+                        _project=None, _stand_cfg=None, _ws_root=None):
+    return _stand_wrap(__import__("stand").db_migrations, dict(
+        action=action, dir_path=dir_path, pattern=pattern,
+        _project=_project, _cfg=_stand_cfg or {}, _ws_root=_ws_root), "db_migrations")
+
+
+S_STAND_LOG_SEARCH = {
+    "type": "function",
+    "function": {
+        "name": "app_log_search",
+        "description": "Умный поиск и анализ логов сервера проекта: поиск по тексту/regex, фильтр уровня ERROR/WARN, последние N минут, группировка повторяющихся ошибок (с примером контекста и счётчиком) и курсор next_cursor. Жёстко читает только файлы из папки логов в настройках стенда. Пароли/токены маскируются.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Строка или регулярное выражение для поиска (пусто — все записи нужного уровня)"},
+                "file": {"type": "string", "description": "Имя файла в папке логов (пусто — самый свежий)"},
+                "level": {"type": "string", "description": "Минимальный уровень: ERROR, WARN, INFO, DEBUG (необязательно)"},
+                "minutes": {"type": "integer", "description": "Искать только за последние N минут (0 — за весь прочитанный хвост)"},
+                "context_lines": {"type": "integer", "description": "Строк контекста вокруг совпадения (0–10, по умолчанию 2)"},
+                "max_groups": {"type": "integer", "description": "Максимум групп ошибок в ответе (по умолчанию 25)"},
+                "cursor": {"type": "integer", "description": "Смещение (next_cursor из прошлого вызова) — вернёт ТОЛЬКО строки, добавленные в лог после него"},
+                "tail_lines": {"type": "integer", "description": "Прочитать только последние N строк при обычном режиме (необязательно)"},
+            },
+        },
+    },
+}
+
+S_STAND_API_MAP = {
+    "type": "function",
+    "function": {
+        "name": "app_api_map",
+        "description": "Карта API сервера проекта: маршруты из OpenAPI/Swagger (метод, путь, параметры, тело запроса, ответы, описание). С query/path_prefix ищет нужные эндпоинты. Если OpenAPI на сервере не опубликован — собирает пути из JS главной страницы.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Слово для фильтрации маршрутов (например 'users', 'login', 'report')"},
+                "path_prefix": {"type": "string", "description": "Префикс пути (например '/api/v1')"},
+                "method": {"type": "string", "description": "Фильтр метода: GET, POST, PUT, DELETE"},
+                "openapi_path": {"type": "string", "description": "Путь спецификации OpenAPI, если отличается от /openapi.json"},
+                "max_routes": {"type": "integer", "description": "Максимум маршрутов в ответе (по умолчанию 60)"},
+            },
+        },
+    },
+}
+
+S_STAND_API_TEST = {
+    "type": "function",
+    "function": {
+        "name": "app_api_test",
+        "description": "Выполняет повторяемый API-сценарий проверки бизнес-логики через HTTP на сервере проекта. Сценарий — JSON-объект {name, read_only, vars, steps:[{name, method, path, params, json_body, expect:{status, json, contains, not_contains, json_exists}, save:{имя:'путь.к.полю'}}], cleanup:[...]}. В шагах доступны подстановки ${имя_переменной}. Сценарий можно сохранить в stand_tests/<имя>.json в папке проекта и запускать по name. В режиме «Только чтение» разрешены только сценарии read_only=true, где ВСЕ шаги (и cleanup) имеют метод GET/HEAD/OPTIONS.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Имя JSON-файла в папке stand_tests/ проекта (например smoke_login) — вместо передачи scenario"},
+                "scenario": {"type": "object", "description": "Или передайте сам объект сценария {name, read_only, steps, cleanup, vars}"},
+                "vars": {"type": "object", "description": "Значения переменных для подстановки ${имя} (дополняют vars сценария)"},
+                "stop_on_error": {"type": "boolean", "description": "Останавливаться на первом упавшем шаге (по умолчанию true; cleanup всё равно выполнится)"},
+            },
+        },
+    },
+}
+
+S_STAND_VERIFY_UPDATE = {
+    "type": "function",
+    "function": {
+        "name": "app_verify_update",
+        "description": "Единая проверка стенда ПОСЛЕ того, как пользователь сам обновил сервер из репозитория: доступность сервера и health, сравнение commit/версии на сервере с ожидаемым коммитом и HEAD репозитория (показывает, не остался ли сервер на старой сборке!), smoke-запросы, подключение к БД, открытие главной страницы в браузере (ошибки JS и HTTP), свежие ошибки в логе. Сам ничего не перезапускает и не обновляет.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "health_path": {"type": "string", "description": "Необязательно: путь health/версии эндпоинта (иначе авто-поиск /health, /api/health и т.д. и настройки стенда)"},
+                "expect_commit": {"type": "string", "description": "Необязательно: коммит или версия, которые ДОЛЖНЫ работать после обновления (если известны)"},
+                "smoke_paths": {"type": "array", "items": {"type": "string"}, "description": "Необязательно: пути GET для быстрой проверки (например ['/api/me', '/api/settings'])"},
+                "run_browser": {"type": "boolean", "description": "Открывать ли главную страницу в браузере (по умолчанию true)"},
+                "check_db": {"type": "boolean", "description": "Проверять ли подключение к БД (по умолчанию true)"},
+            },
+        },
+    },
+}
+
+S_STAND_DB_DIAG = {
+    "type": "function",
+    "function": {
+        "name": "db_diag",
+        "description": "Диагностика БД стенда (только чтение) для нужной СУБД (PostgreSQL, MS SQL, MySQL/MariaDB, SQLite): action=explain — план SELECT-запроса (безопасный EXPLAIN без выполнения запроса с ANALYZE), locks — блокировки и кто кого ждёт, sessions — активные сессии/долгие запросы, tables — размеры таблиц, indexes — индексы таблицы. Отвечает на вопросы 'почему медленно' и 'почему зависло'.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "description": "explain | locks | sessions | tables | indexes"},
+                "sql": {"type": "string", "description": "Для explain: SELECT-запрос (без слова EXPLAIN)"},
+                "params": {"type": "array", "items": {}, "description": "Параметры для плейсхолдеров ? в запросе"},
+                "table": {"type": "string", "description": "Для indexes: имя таблицы (например orders или public.orders)"},
+            },
+            "required": ["action"],
+        },
+    },
+}
+
+S_STAND_DB_MIGRATIONS = {
+    "type": "function",
+    "function": {
+        "name": "db_migrations",
+        "description": "Проверка миграций БД БЕЗ их применения (применение выполняет только пользователь своим обновлением). action='status' — сравнить SQL-файлы папки миграций с таблицей миграций в БД и показать неприменённые; action='lint' — статический линтер SQL-файлов на рискованные операции (DROP, DELETE/UPDATE без WHERE, NOT NULL без DEFAULT, смену типа колонки и т.п.).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "description": "status (сверка с БД, по умолчанию) | lint (только линтер SQL)"},
+                "dir_path": {"type": "string", "description": "Необязательно: путь к папке миграций относительно папки проекта (иначе авто-поиск migrations, db/migrations и др.)"},
+                "pattern": {"type": "string", "description": "Необязательно: фильтр имени файла миграций (например '2026' или 'order')"},
+            },
+        },
+    },
+}
+
+STAND_TOOL_NAMES = {"app_request", "db_query", "db_schema", "app_server_log", "app_browser",
+                    "app_log_search", "app_api_map", "app_api_test", "app_verify_update",
+                    "db_diag", "db_migrations"}
 # схемы, видимые модели в режиме стенда (чтение и запись объединены в одну схему:
 # право на конкретное изменение проверяет сервер в execute_tool по фактическим аргументам)
-STAND_TOOL_SCHEMAS = [S_STAND_HTTP, S_STAND_DB_QUERY, S_STAND_DB_SCHEMA, S_STAND_SERVER_LOG, S_STAND_BROWSER]
+STAND_TOOL_SCHEMAS = [S_STAND_HTTP, S_STAND_DB_QUERY, S_STAND_DB_SCHEMA, S_STAND_SERVER_LOG, S_STAND_BROWSER,
+                      S_STAND_LOG_SEARCH, S_STAND_API_MAP, S_STAND_API_TEST, S_STAND_VERIFY_UPDATE,
+                      S_STAND_DB_DIAG, S_STAND_DB_MIGRATIONS]
 
+
+S_EDIT_FILE = {
+    "type": "function",
+    "function": {
+        "name": "edit_file",
+        "description": "Точечное редактирование текстового файла в рабочей папке проекта: замена точных фрагментов old→new (одного или списком replacements). Безопаснее перезаписи файла целиком: фрагмент должен встречаться ровно expected_replacements раз (по умолчанию 1), иначе файл НЕ меняется. Сохраняет BOM, кодировку и переводы строк. Возвращает компактный diff.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "filepath": {"type": "string", "description": "Путь к файлу относительно папки проекта"},
+                "old_text": {"type": "string", "description": "Точный заменяемый фрагмент со всеми отступами (уникальный в файле)"},
+                "new_text": {"type": "string", "description": "Новый текст вместо old_text"},
+                "replacements": {
+                    "type": "array",
+                    "description": "Опционально: несколько правок за один вызов (если задано, old_text/new_text игнорируются)",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "old": {"type": "string", "description": "Точный фрагмент для замены"},
+                            "new": {"type": "string", "description": "Новый фрагмент"},
+                            "expected_replacements": {"type": "integer", "description": "Ожидаемое число вхождений (по умолчанию 1)"},
+                        },
+                        "required": ["old", "new"],
+                    },
+                },
+                "expected_replacements": {"type": "integer", "description": "Ожидаемое число вхождений old_text (по умолчанию 1)"},
+                "dry_run": {"type": "boolean", "description": "true — показать diff, но НЕ записывать файл"},
+            },
+            "required": ["filepath"],
+        },
+    },
+}
+
+S_CODE_OUTLINE = {
+    "type": "function",
+    "function": {
+        "name": "code_outline",
+        "description": "Карта кода файла (.py, .js, .ts, .tsx, .jsx, .vue) без чтения всего файла: функции, классы, методы и HTTP-маршруты с номерами строк. С параметром symbol возвращает только код указанной функции/класса с контекстом — это экономит десятки чтений и токенов.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Путь к файлу кода относительно папки проекта"},
+                "symbol": {"type": "string", "description": "Необязательно: имя функции/класса/метода (например 'my_func' или 'UserService.save') — вернуть только её код"},
+                "context_lines": {"type": "integer", "description": "Строк контекста до/после символа (по умолчанию 8)"},
+                "max_symbols": {"type": "integer", "description": "Максимум символов в карте (по умолчанию 250)"},
+                "include_methods": {"type": "boolean", "description": "Включать методы классов в карту (по умолчанию true)"},
+            },
+            "required": ["path"],
+        },
+    },
+}
+
+S_SYNTAX_CHECK = {
+    "type": "function",
+    "function": {
+        "name": "syntax_check",
+        "description": "Проверка синтаксиса кода БЕЗ его выполнения: Python (.py через AST), JavaScript (.js через node --check по пути из общих настроек КРАБа), inline-JS в HTML и JSON. Рекомендуется вызывать после edit_file/write_text_file перед коммитом.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Список файлов для проверки (или одна строка с путями через запятую)"},
+                "language": {"type": "string", "description": "Необязательно: python | javascript | json (иначе определяется по расширению)"},
+                "max_files": {"type": "integer", "description": "Максимум файлов за вызов (по умолчанию 40, максимум 100)"},
+            },
+            "required": ["paths"],
+        },
+    },
+}
+
+S_GIT_SHOW = {
+    "type": "function",
+    "function": {
+        "name": "git_show",
+        "description": "Просмотр коммита или версии файла в конкретном коммите (git show commit:file). Полезно для диагностики регрессий — что менялось в коммите.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "commit": {"type": "string", "description": "Хэш коммита, ветка или тег (по умолчанию HEAD)"},
+                "file_path": {"type": "string", "description": "Необязательно: путь файла — вернуть содержимое этого файла в указанном коммите"},
+                "max_chars": {"type": "integer", "description": "Лимит символов вывода (по умолчанию 18000, максимум 40000)"},
+            },
+        },
+    },
+}
+
+S_GIT_BLAME = {
+    "type": "function",
+    "function": {
+        "name": "git_blame",
+        "description": "История изменения строк файла: кто и каким коммитом последний раз менял каждую строку (git blame с автором, датой и summary). Для поиска коммита-виновника регрессии.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "file_path": {"type": "string", "description": "Путь к файлу (относительно репозитория или папки проекта)"},
+                "start_line": {"type": "integer", "description": "Необязательно: первая строка диапазона"},
+                "end_line": {"type": "integer", "description": "Необязательно: последняя строка диапазона"},
+                "max_lines": {"type": "integer", "description": "Максимум строк в ответе (по умолчанию 120, максимум 400)"},
+            },
+            "required": ["file_path"],
+        },
+    },
+}
+
+
+# ---------------------------------------------------------------------------
+# release_preflight: проверка готовности к публикации (только чтение — ничего не коммитит)
+# ---------------------------------------------------------------------------
+_SECRET_PATTERNS = [
+    ("private_key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
+    ("api_key_value", re.compile(r"(?i)(?:api[_-]?key|access[_-]?token|secret[_-]?key)\s*[=:]\s*['\"][A-Za-z0-9_\-]{20,}['\"]")),
+    ("bearer_hardcoded", re.compile(r"(?i)authorization\s*[=:]\s*['\"]Bearer\s+[A-Za-z0-9._\-]{24,}['\"]")),
+    ("password_literal", re.compile(r"(?i)(?:password|passwd|pwd)\s*[=:]\s*['\"][^'\"\s]{8,}['\"]")),
+    ("selectel_or_openai_style_key", re.compile(r"\b(?:sk-[A-Za-z0-9]{24,}|ghp_[A-Za-z0-9]{24,}|gho_[A-Za-z0-9]{24,})\b")),
+    ("connection_string_pwd", re.compile(r"(?i)(?:PWD|Password)\s*=\s*[^;'\"\s]{6,}")),
+]
+_SECRET_ALLOW_HINT = re.compile(r"(?i)(process\.env|os\.getenv|os\.environ|env\.get|settings\.|config\.|placeholder|example|test_|dummy|xxx|changeme|\$\{|<password|ваш_пароль)")
+
+_JUNK_FILE_RE = re.compile(r"(^|/)(\.env(\..+)?|.*\.(log|tmp|bak|old|orig|swp|sqlite3?|db|pyc))$|(~$)|(^|/)(__pycache__|node_modules|\.pytest_cache|\.mypy_cache|dist|\.idea|\.vs)(/|$)", re.I)
+_JUNK_EXCEPT_RE = re.compile(r"\.env\.example$", re.I)
+
+
+def _check_added_lines_for_secrets(diff_text):
+    """Ищет секреты только в ДОБАВЛЕННЫХ строках diff. Само значение секрета не возвращает — только тип и файл."""
+    findings = []
+    cur_file = ""
+    cur_line = 0
+    new_line_pos = 0
+    for line in (diff_text or "").splitlines():
+        if line.startswith("+++ b/"):
+            cur_file = line[6:]
+            continue
+        if line.startswith("@@"):
+            m = re.search(r"\+(\d+)", line)
+            if m:
+                cur_line = int(m.group(1)) - 1
+            continue
+        if line.startswith("+") and not line.startswith("+++"):
+            cur_line += 1
+            content = line[1:]
+            if _SECRET_ALLOW_HINT.search(content):
+                continue
+            # игнорируем очевидные CSS/документационные примеры с дефисами слов password =
+            stripped = content.strip()
+            if stripped.startswith(("*", "//", "#")) and "password" in stripped.lower() and "=" not in stripped:
+                continue
+            for kind, rx in _SECRET_PATTERNS:
+                if rx.search(content):
+                    # исключаем шум в lock-файлах
+                    if cur_file.endswith((".lock", "package-lock.json", "yarn.lock")) and kind in ("password_literal",):
+                        continue
+                    findings.append({"file": cur_file, "line": cur_line, "type": kind})
+                    break
+        elif line.startswith("-") and not line.startswith("---"):
+            continue
+        else:
+            cur_line += 1
+    return findings
+
+
+def release_preflight(_project=None):
+    """Проверка перед коммитом/пушем: git-статус, секреты в изменениях, мусор, синтаксис изменённого кода, версии, миграции."""
+    repo = _find_repo(_project)
+    ws = _workspace(_project)
+    rep = {"ok": True, "repo": _display(repo, _project), "blockers": [], "warnings": [], "checks": {}}
+
+    code, branch = _git_run(["rev-parse", "--abbrev-ref", "HEAD"], repo)
+    rep["branch"] = (branch or "").strip()
+    code, st_p = _git_run(["status", "--porcelain"], repo)
+    status_lines = [l for l in (st_p or "").splitlines() if l.strip()]
+    rep["changed_files_count"] = len(status_lines)
+
+    # список путей (учитываем переименования a -> b)
+    changed_paths = []
+    untracked = []
+    staged_paths = []
+    for ln in status_lines:
+        code2 = ln[:2]
+        pth = ln[3:].strip()
+        if " -> " in pth:
+            pth = pth.split(" -> ")[-1].strip()
+        pth = pth.strip('"')
+        changed_paths.append(pth)
+        if code2 == "??":
+            untracked.append(pth)
+        if code2[0] not in (" ", "?"):
+            staged_paths.append(pth)
+
+    prot, allow_prot = _git_protected_branches(_project)
+    if prot:
+        rep["protected_branches"] = prot
+        if rep["branch"] in prot and not allow_prot:
+            rep["warnings"].append("Текущая ветка «%s» входит в защищённые — для пуша используйте ветку изменений (git_branch create) "
+                                   "или включите настройку «Разрешить прямой пуш в защищённые ветки»." % rep["branch"])
+
+    # diff (staged + unstaged)
+    _, d1 = _git_run(["diff", "--no-color"], repo)
+    _, d2 = _git_run(["diff", "--cached", "--no-color"], repo)
+    _, d3 = _git_run(["diff", "--no-color", "--check"], repo)
+    full_diff = (d1 or "") + "\n" + (d2 or "")
+
+    # секреты в изменённых и НОВЫХ неотслеживаемых текстовых файлах
+    sec_hits = _check_added_lines_for_secrets(full_diff)
+    for u in untracked[:50]:
+        if _JUNK_FILE_RE.search(u) and not _JUNK_EXCEPT_RE.search(u):
+            continue
+        cand = os.path.realpath(os.path.join(repo, u))
+        if not cand.startswith(os.path.realpath(repo) + os.sep) or not os.path.isfile(cand):
+            continue
+        try:
+            if os.path.getsize(cand) < 2 * 1024 * 1024 and os.path.splitext(cand)[1].lower() not in _EDIT_SKIP_EXTS:
+                with open(cand, "r", encoding="utf-8", errors="replace") as f:
+                    txt = f.read()
+                fake_diff = "+++ b/%s\n@@ -0,0 +1,1 @@\n" % u + "\n".join("+" + x for x in txt.splitlines())
+                sec_hits.extend(_check_added_lines_for_secrets(fake_diff))
+        except Exception:
+            pass
+    # уберём дубли
+    seen_s = set()
+    uniq_sec = []
+    for h in sec_hits:
+        k = (h["file"], h["line"], h["type"])
+        if k not in seen_s:
+            seen_s.add(k)
+            uniq_sec.append(h)
+    if uniq_sec:
+        # секрет в отслеживаемом .env.example или tests часто ложный — предупреждение, но явно показываем
+        for h in uniq_sec[:25]:
+            msg = "Похоже на секрет (%s) в %s:%s — проверьте вручную перед коммитом (значение скрыто)." % (h["type"], h["file"], h["line"])
+            if not re.search(r"test|example|sample|docs/", h["file"], re.I):
+                rep["blockers"].append(msg)
+            else:
+                rep["warnings"].append(msg)
+    rep["checks"]["secrets_scan"] = {"checked_files": len(changed_paths), "suspicious": len(uniq_sec)}
+
+    # мусорные и крупные файлы
+    junk_found = []
+    big_found = []
+    for pth in changed_paths:
+        if _JUNK_FILE_RE.search(pth) and not _JUNK_EXCEPT_RE.search(pth):
+            junk_found.append(pth)
+        fp = os.path.realpath(os.path.join(repo, pth))
+        if fp.startswith(os.path.realpath(repo) + os.sep) and os.path.isfile(fp):
+            try:
+                sz = os.path.getsize(fp)
+                if sz > 5 * 1024 * 1024 and pth not in ("bin/index.html",):
+                    big_found.append({"file": pth, "mb": round(sz / 1048576.0, 2)})
+            except OSError:
+                pass
+    if junk_found:
+        rep["blockers"].append("В изменениях есть временные/служебные файлы (не включайте их в коммит, передайте files=[...] явно): %s" %
+                               ", ".join(junk_found[:20]))
+    if big_found:
+        rep["warnings"].append("Изменены файлы больше 5 МБ (проверьте, не бинарники/данные ли): %s" % big_found[:10])
+
+    # git diff --check (пробелы в конце строк, конфликтные маркеры)
+    if (d3 or "").strip():
+        ws_errs = [x for x in d3.splitlines() if "trailing whitespace" not in x and "new blank line at EOF" not in x]
+        if ws_errs:
+            rep["warnings"].append("git diff --check нашёл проблемы форматирования/конфликтные маркеры: %s" % "; ".join(ws_errs[:8]))
+
+    # синтаксис изменённых py/js/json/html файлов
+    syntax_files = [pth for pth in changed_paths
+                    if os.path.splitext(pth)[1].lower() in (".py", ".js", ".mjs", ".cjs", ".json", ".html", ".htm")
+                    and os.path.isfile(os.path.join(repo, pth))]
+    syntax_res = None
+    if syntax_files:
+        try:
+            rel_ws = []
+            rel_ws_names = {}
+            for pth in syntax_files[:60]:
+                fp = os.path.realpath(os.path.join(repo, pth))
+                if fp == ws or fp.startswith(ws + os.sep):
+                    rr = os.path.relpath(fp, ws).replace(os.sep, "/")
+                    rel_ws.append(rr)
+                    rel_ws_names[rr] = pth
+            if rel_ws:
+                syntax_res = json.loads(syntax_check(paths=rel_ws, _project=_project))
+                for f in syntax_res.get("files", []):
+                    if f.get("path") in rel_ws_names:
+                        f["repo_path"] = rel_ws_names[f["path"]]
+                fails = [f for f in (syntax_res.get("files") or []) if f.get("ok") is False]
+                if fails:
+                    rep["blockers"].append("Синтаксические ошибки в изменённых файлах (%d): %s" %
+                                           (len(fails), "; ".join("%s: %s" % (f.get("path"), (f.get("errors") or [{}])[0].get("message", ""))[:90] for f in fails[:5])))
+                node_note = [f for f in (syntax_res.get("files") or []) if f.get("ok") is None]
+                if node_note:
+                    rep["warnings"].append("Проверка JS не выполнена: не указан путь к node.exe (общие настройки КРАБа).")
+                rep["checks"]["syntax"] = syntax_res.get("summary")
+            elif repo != ws:
+                rep["warnings"].append("Изменённые файлы кода лежат вне рабочей папки проекта (%s) — синтаксис через syntax_check не проверялся." % repo)
+        except Exception as e:
+            rep["warnings"].append("syntax_check не выполнен: %s" % str(e)[:200])
+
+    # Сверка версий package.json / version.json / pyproject.toml (если найдены)
+    ver_files = {}
+    for vf in ("package.json", "bin/version.json", "version.json", "pyproject.toml", "pom.xml"):
+        for base_dir in (ws, repo):
+            vf_path = os.path.join(base_dir, vf)
+            if os.path.isfile(vf_path) and vf not in ver_files:
+                try:
+                    if vf.endswith(".json"):
+                        ver_files[vf] = json.load(open(vf_path, encoding="utf-8-sig")).get("version", "")
+                    elif vf.endswith(".toml"):
+                        m = re.search(r'^\s*version\s*=\s*["\']([^"\']+)["\']', open(vf_path, encoding="utf-8-sig").read(), re.M)
+                        if m:
+                            ver_files[vf] = m.group(1)
+                except Exception:
+                    pass
+    rep["versions_found"] = ver_files
+    uniq_vers = set(v for v in ver_files.values() if v)
+    if len(uniq_vers) > 1:
+        rep["warnings"].append("В файлах проекта разные номера версий (%s) — проверьте, не забыли ли обновить один из них." %
+                               ", ".join("%s=%s" % kv for kv in ver_files.items()))
+
+    # Отчёт о миграциях (если папка с миграциями есть в проекте — только линтер изменённых SQL)
+    mig_dirs = []
+    for rel_m in ("migrations", "db/migrations", "database/migrations", "alembic/versions", "sql/migrations"):
+        cand_m = os.path.join(ws, rel_m)
+        if os.path.isdir(cand_m):
+            mig_dirs.append(rel_m)
+    changed_mig_sql = []
+    for pth in changed_paths:
+        if pth.lower().endswith(".sql") and ("migrat" in pth.lower() or "schema" in pth.lower() or any(pth.startswith(md + "/") for md in mig_dirs)):
+            fp = os.path.join(repo, pth)
+            if os.path.isfile(fp):
+                try:
+                    txt = open(fp, encoding="utf-8", errors="replace").read()[:150000]
+                    w = _lint_sql_static_for_preflight(txt)
+                    if w:
+                        changed_mig_sql.append({"file": pth, "warnings": w})
+                except Exception:
+                    pass
+    if changed_mig_sql:
+        rep["warnings"].append("Изменённые SQL-файлы миграций содержат рискованные операции — смотрите checks.migrations_lint перед обновлением стенда.")
+    rep["checks"]["migrations_lint"] = changed_mig_sql
+
+    if not rep["branch"] or rep["branch"] == "HEAD":
+        rep["blockers"].append("Репозиторий в состоянии detached HEAD — переключитесь на ветку (git_branch switch) перед коммитом.")
+
+    rep["ok"] = len(rep["blockers"]) == 0
+    rep["ready_to_commit"] = rep["ok"] and len(status_lines) > 0
+    rep["untracked_count"] = len(untracked)
+    rep["staged_count"] = len(staged_paths)
+    rep["changed_files"] = changed_paths[:80]
+    rep["advice"] = (
+        "Блокеров для публикации не найдено. Делайте git_commit(message=..., files=[только ваши изменённые файлы]) "
+        "— не включайте посторонние изменения, и пушьте в рабочую ветку."
+        if rep["ready_to_commit"] else
+        ("Блокеров нет, но рабочая копия чистая — коммитить нечего." if rep["ok"]
+         else "Перед коммитом/пушем устраните пункты из blockers (или передайте files=[...] только нужные файлы, если мусор в untracked).")
+    )
+    return _j(rep)
+
+
+def _lint_sql_static_for_preflight(sql_text):
+    clean = re.sub(r"/\*.*?\*/", " ", sql_text, flags=re.S)
+    clean = re.sub(r"--[^\n]*", " ", clean)
+    out = []
+    if re.search(r"\bDROP\s+(TABLE|COLUMN|SCHEMA|DATABASE)\b", clean, re.I):
+        out.append("DROP TABLE/COLUMN/SCHEMA — риск потери данных")
+    if re.search(r"\bTRUNCATE\b", clean, re.I):
+        out.append("TRUNCATE — очистка таблицы")
+    for m in re.finditer(r"\bDELETE\s+FROM\s+([^\s;]+)((?:(?!;).)*)", clean, re.I | re.S):
+        if not re.search(r"\bWHERE\b", m.group(2), re.I):
+            out.append("DELETE без WHERE: " + m.group(1)[:40])
+    for m in re.finditer(r"\bUPDATE\s+([^\s;]+)\s+SET\s+((?:(?!;).)*)", clean, re.I | re.S):
+        if not re.search(r"\bWHERE\b", m.group(2), re.I):
+            out.append("UPDATE без WHERE: " + m.group(1)[:40])
+    return out
+
+
+S_RELEASE_PREFLIGHT = {
+    "type": "function",
+    "function": {
+        "name": "release_preflight",
+        "description": "Проверка готовности к публикации (только чтение, ничего не коммитит): состояние ветки git (защищённые ветки, detached HEAD), поиск секретов в изменениях (показывает файл/строку/тип, без самого секрета), поиск временного мусора и крупных файлов, git diff --check, проверка синтаксиса изменённого кода (Python AST / node --check / JSON), сверка номеров версий и линтер изменённых SQL-миграций. Вызывайте перед git_commit/git_push.",
+        "parameters": {"type": "object", "properties": {}},
+    },
+}
 
 # Реестр: имя → функция
 TOOL_REGISTRY = {
     "list_workspace_files": list_workspace_files,
     "search_in_files": search_in_files,
+    "edit_file": edit_file,
+    "code_outline": code_outline,
+    "syntax_check": syntax_check,
+    "release_preflight": release_preflight,
     "read_text_file": read_text_file,
     "read_docx": read_docx,
     "read_xlsx": read_xlsx,
@@ -2233,6 +3713,8 @@ TOOL_REGISTRY = {
     "git_status": git_status,
     "git_diff": git_diff,
     "git_log": git_log,
+    "git_show": git_show,
+    "git_blame": git_blame,
     "git_branch": git_branch,
     "git_commit": git_commit,
     "git_pull": git_pull,
@@ -2244,16 +3726,23 @@ TOOL_REGISTRY = {
     "db_schema": stand_db_schema,
     "app_server_log": stand_app_server_log,
     "app_browser": stand_app_browser,
+    "app_log_search": stand_app_log_search,
+    "app_api_map": stand_app_api_map,
+    "app_api_test": stand_app_api_test,
+    "app_verify_update": stand_app_verify_update,
+    "db_diag": stand_db_diag,
+    "db_migrations": stand_db_migrations,
 }
 
 READONLY_TOOL_SCHEMAS = [
     S_LIST_FILES, S_SEARCH, S_READ_TEXT, S_READ_DOCX,
     S_READ_XLSX, S_READ_PDF, S_TIME, S_CALC,
     S_OCR, S_READ_PPTX, S_READ_EMAIL,
-    S_GIT_STATUS, S_GIT_DIFF, S_GIT_LOG,
+    S_GIT_STATUS, S_GIT_DIFF, S_GIT_LOG, S_GIT_SHOW, S_GIT_BLAME,
+    S_CODE_OUTLINE, S_SYNTAX_CHECK, S_RELEASE_PREFLIGHT,
 ]
 AUTONOMY_TOOL_SCHEMAS = [
-    S_WRITE_TEXT, S_CREATE_DOCX, S_CREATE_XLSX, S_MANAGE, S_PY, S_CREATE_PPTX,
+    S_EDIT_FILE, S_WRITE_TEXT, S_CREATE_DOCX, S_CREATE_XLSX, S_MANAGE, S_PY, S_CREATE_PPTX,
     S_GIT_CLONE, S_GIT_BRANCH, S_GIT_COMMIT, S_GIT_PULL, S_GIT_PUSH, S_GIT_MERGE,
 ]
 # Инструменты, которым нужен интернет: включаются отдельной галочкой «Доступ в интернет»
